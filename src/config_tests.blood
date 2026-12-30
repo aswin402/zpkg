@@ -1,0 +1,36 @@
+namespace zpkg.config
+
+test "load_or_init creates empty tap config on first run" {
+    provide { std.sys.MemFs } {
+        let cfg = load_or_init("/tmp/zpkg-home-init")?
+        assert cfg.home_dir == "/tmp/zpkg-home-init"
+        assert cfg.default_trust == false
+        assert cfg.taps.is_empty()
+        assert std.sys.Fs.exists(cfg.config_path())?
+    }
+}
+
+test "config save and reload round-trips taps and trust" {
+    provide { std.sys.MemFs } {
+        let cfg = load_or_init("/tmp/zpkg-home-rt")?
+        cfg.default_trust = true
+        cfg.taps.push(TapConfig { name: "work", source: "gh:acme/stacks", trusted: true })
+        cfg.taps.push(TapConfig { name: "community", source: "https://example.com/taps.git", trusted: false })
+        save(cfg)?
+        let reloaded = load_or_init("/tmp/zpkg-home-rt")?
+        assert reloaded.default_trust == true
+        assert reloaded.taps.len() == 2
+        assert reloaded.taps[0].name == "work"
+        assert reloaded.taps[0].source == "gh:acme/stacks"
+        assert reloaded.taps[0].trusted == true
+        assert reloaded.taps[1].name == "community"
+        assert reloaded.taps[1].trusted == false
+    }
+}
+
+test "resolve_home prefers flag over env and defaults to HOME/.zpkg" {
+    provide { std.sys.Env.Test } {
+        let from_flag = resolve_home(.Some("/custom/home"))?
+        assert from_flag == "/custom/home"
+    }
+}

@@ -1,0 +1,124 @@
+namespace zpkg.config
+
+@derive(std.Eq, std.Show)
+pub struct TapConfig {
+    pub name: str,
+    pub source: str,
+    pub trusted: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct GlobalConfig {
+    pub home_dir: str,
+    pub default_trust: bool = false,
+    pub taps: Vec<TapConfig> = [],
+}
+
+pub fn GlobalConfig.config_path(c: GlobalConfig) -> str {
+    std.path.join(c.home_dir, "config.toml")
+}
+
+pub fn GlobalConfig.taps_dir(c: GlobalConfig) -> str {
+    std.path.join(c.home_dir, "taps")
+}
+
+pub fn GlobalConfig.repos_dir(c: GlobalConfig) -> str {
+    std.path.join(std.path.join(c.home_dir, "cache"), "repos")
+}
+
+pub fn GlobalConfig.snapshots_dir(c: GlobalConfig) -> str {
+    std.path.join(std.path.join(c.home_dir, "cache"), "snapshots")
+}
+
+pub fn resolve_home(home_flag: Option<str>) -> str needs { std.sys.Env } fails { zpkg.error.ZpkgError } {
+    if home_flag is .Some(dir) {
+        if !dir.trim().is_empty() {
+            return dir.clone()
+        }
+    }
+    if std.sys.Env.var("ZPKG_HOME") is .Some(env_dir) {
+        if !env_dir.trim().is_empty() {
+            return env_dir
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(home, ".zpkg")
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(profile) {
+        if !profile.trim().is_empty() {
+            return std.path.join(profile, ".zpkg")
+        }
+    }
+    fail zpkg.error.ZpkgError.Io { msg: "could not determine home directory (set --home or ZPKG_HOME)" }
+}
+
+pub fn save(c: GlobalConfig) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    std.sys.Fs.make_dir_all(c.home_dir) catch {
+        e => fail zpkg.error.io_err("create zpkg home dir", e)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# zpkg global configuration\n")
+    out.push_str("default_trust = ")
+    if c.default_trust {
+        out.push_str("true\n")
+    } else {
+        out.push_str("false\n")
+    }
+    for tap in c.taps {
+        out.push_str("\n[[taps]]\n")
+        out.push_str("name = ")
+        out.push_str(toml.format_toml_string(tap.name))
+        out.push_str("\nsource = ")
+        out.push_str(toml.format_toml_string(tap.source))
+        out.push_str("\ntrusted = ")
+        if tap.trusted {
+            out.push_str("true\n")
+        } else {
+            out.push_str("false\n")
+        }
+    }
+    let path = c.config_path()
+    std.sys.Fs.write_atomic(path, out.view_of()) catch {
+        e => fail zpkg.error.io_err("write config.toml", e)
+    }
+}
+
+pub fn load_or_init(home_dir: str) -> GlobalConfig needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let cfg = GlobalConfig { home_dir: home_dir.clone(), default_trust: false, taps: [] }
+    let path = cfg.config_path()
+    let exists = std.sys.Fs.exists(path) catch {
+        e => fail zpkg.error.io_err("check config.toml", e)
+    }
+    if !exists {
+        save(cfg)?
+        return cfg
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail zpkg.error.io_err("read config.toml", e)
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path, msg: "config.toml is not valid UTF-8" }
+    }
+    let doc = toml.parse(text) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path, msg: "$e" }
+    }
+    let default_trust = doc.get_bool("default_trust") ?? false
+    let taps: Vec<TapConfig> = []
+    if doc.get_array("taps") is .Some(items) {
+        for item in items {
+            let name = item.get_str("name") ?? ""
+            let source = item.get_str("source") ?? ""
+            if name.trim().is_empty() || source.trim().is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path,
+                    msg: "each [[taps]] entry requires non-empty 'name' and 'source'",
+                }
+            }
+            let trusted = item.get_bool("trusted") ?? false
+            taps.push(TapConfig { name, source, trusted })
+        }
+    }
+    GlobalConfig { home_dir: home_dir.clone(), default_trust, taps }
+}

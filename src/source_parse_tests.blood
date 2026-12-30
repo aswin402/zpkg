@@ -1,0 +1,86 @@
+namespace zpkg.source_parse
+
+test "parses local paths and tilde expansion" {
+    let s1 = parse_source("./stack", .None, .None, .Some("/home/dev"))?
+    assert s1 == SourceSpec.Local { path: "./stack" }
+
+    let s2 = parse_source("../a/b", .None, .None, .None)?
+    assert s2 == SourceSpec.Local { path: "../a/b" }
+
+    let s3 = parse_source("/abs/stack", .None, .None, .None)?
+    assert s3 == SourceSpec.Local { path: "/abs/stack" }
+
+    let s4 = parse_source("~/stacks/s", .None, .None, .Some("/home/dev"))?
+    assert s4 == SourceSpec.Local { path: "/home/dev/stacks/s" }
+
+    let s5 = parse_source("file:///opt/s", .None, .None, .None)?
+    assert s5 == SourceSpec.Local { path: "/opt/s" }
+}
+
+test "parses git shorthands with subpath and ref" {
+    let g1 = parse_source("gh:org/repo", .None, .None, .None)?
+    assert g1 == SourceSpec.Git { url: "https://github.com/org/repo.git", subdir: "", ref_name: "" }
+
+    let g2 = parse_source("github:org/repo/stacks/cli#v1.2.0", .None, .None, .None)?
+    assert g2 == SourceSpec.Git { url: "https://github.com/org/repo.git", subdir: "stacks/cli", ref_name: "v1.2.0" }
+
+    let g3 = parse_source("gl:org/repo/sub#main", .None, .None, .None)?
+    assert g3 == SourceSpec.Git { url: "https://gitlab.com/org/repo.git", subdir: "sub", ref_name: "main" }
+
+    let g4 = parse_source("cb:org/repo#deadbeef", .None, .None, .None)?
+    assert g4 == SourceSpec.Git { url: "https://codeberg.org/org/repo.git", subdir: "", ref_name: "deadbeef" }
+}
+
+test "parses full git urls with double-slash subdir and ref" {
+    let u1 = parse_source("https://example.com/org/repo.git//sub/dir#v2.0.0", .None, .None, .None)?
+    assert u1 == SourceSpec.Git { url: "https://example.com/org/repo.git", subdir: "sub/dir", ref_name: "v2.0.0" }
+
+    let u2 = parse_source("git@github.com:org/repo.git//layers/ci#main", .None, .None, .None)?
+    assert u2 == SourceSpec.Git { url: "git@github.com:org/repo.git", subdir: "layers/ci", ref_name: "main" }
+
+    let u3 = parse_source("git+https://host/a/b.git#abc", .None, .None, .None)?
+    assert u3 == SourceSpec.Git { url: "https://host/a/b.git", subdir: "", ref_name: "abc" }
+}
+
+test "parses tap aliases" {
+    let t1 = parse_source("blood-cli", .None, .None, .None)?
+    assert t1 == SourceSpec.Tap { tap: .None, name: "blood-cli", ref_name: "", subdir: "" }
+
+    let t2 = parse_source("official/blood-cli#v0.1.0", .None, .None, .None)?
+    assert t2 == SourceSpec.Tap { tap: .Some("official"), name: "blood-cli", ref_name: "v0.1.0", subdir: "" }
+}
+
+test "cli ref and subdir overrides replace inline values" {
+    let g = parse_source("gh:a/b/old#v1", .Some("v2"), .Some("new"), .None)?
+    assert g == SourceSpec.Git { url: "https://github.com/a/b.git", subdir: "new", ref_name: "v2" }
+}
+
+test "rejects malformed sources" {
+    let r1 = try parse_source("", .None, .None, .None)
+    assert r1.is_err()
+    let r2 = try parse_source("gh:onlyowner", .None, .None, .None)
+    assert r2.is_err()
+    let r3 = try parse_source("gh:/repo", .None, .None, .None)
+    assert r3.is_err()
+    let r4 = try parse_source("https://", .None, .None, .None)
+    assert r4.is_err()
+}
+
+test "resolve_child_source joins relative subdir inside git parent" {
+    let parent = SourceSpec.Git { url: "https://github.com/a/b.git", subdir: "stacks/cli", ref_name: "v1" }
+    let c1 = resolve_child_source(parent, "/ignored", "./layers/git", .None)?
+    assert c1 == SourceSpec.Git { url: "https://github.com/a/b.git", subdir: "stacks/cli/layers/git", ref_name: "v1" }
+
+    let c2 = resolve_child_source(parent, "/ignored", "../layers/git", .None)?
+    assert c2 == SourceSpec.Git { url: "https://github.com/a/b.git", subdir: "stacks/layers/git", ref_name: "v1" }
+
+    let bad = try resolve_child_source(parent, "/ignored", "../../../escape", .None)
+    assert bad.is_err()
+}
+
+test "normalize_git_url and is_commit_sha" {
+    assert normalize_git_url("https://GitHub.com/Org/Repo.git/") == "https://github.com/Org/Repo"
+    assert is_commit_sha("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b")
+    assert !is_commit_sha("v0.1.0")
+    assert !is_commit_sha("9f86d081884c7d659a2feaa0c55ad015a3bf4f1z")
+}

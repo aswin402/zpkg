@@ -1,0 +1,305 @@
+namespace zpkg.source_parse
+
+@derive(std.Eq, std.Show)
+pub enum SourceSpec {
+    Local { path: str },
+    Git { url: str, subdir: str, ref_name: str },
+    Tap { tap: Option<str>, name: str, ref_name: str, subdir: str },
+}
+
+priv fn slice_owned(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let raw = std.bytes.of_str(s)
+    let v = raw.view_of()
+    out.push_bytes(v[from..to])
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && s.byte(start) == 47u8 {
+        start += 1
+    }
+    while end > start && s.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    slice_owned(s, start, end)
+}
+
+priv fn split_ref(s: str) -> (str, str) {
+    let p = try std.text.rsplit_once(s, "#")
+    match p {
+        .Ok(pair) => (pair.before, pair.after),
+        .Err(_) => (s.clone(), ""),
+    }
+}
+
+priv fn validate_clean_subdir(sub: str) -> str fails { zpkg.error.ZpkgError } {
+    let trimmed = trim_slashes(sub)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let parts = trimmed.split("/")
+    let clean: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if clean.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidSource { msg: "subdir escapes repository root: '$sub'" }
+            }
+            let _ = clean.pop() catch { NotFound { .. } => "" }
+        } else {
+            clean.push(part.clone())
+        }
+    }
+    std.text.join(clean, "/")
+}
+
+priv fn parse_shorthand(host: str, rest: str, ref_override: Option<str>, subdir_override: Option<str>) -> SourceSpec fails { zpkg.error.ZpkgError } {
+    let (body, inline_ref) = split_ref(rest)
+    let trimmed = trim_slashes(body)
+    if trimmed.is_empty() || body.starts_with("/") {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "expected owner/repo after shorthand prefix: '$rest'" }
+    }
+    let parts = trimmed.split("/")
+    if parts.len() < 2 {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "expected owner/repo in shorthand: '$rest'" }
+    }
+    let owner = parts[0].clone()
+    let repo = parts[1].clone()
+    if owner.is_empty() || repo.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "empty owner or repo in shorthand: '$rest'" }
+    }
+    let sub_parts: Vec<str> = []
+    for i in 2..parts.len() {
+        if !parts[i].is_empty() {
+            sub_parts.push(parts[i].clone())
+        }
+    }
+    let inline_subdir = std.text.join(sub_parts, "/")
+    let final_ref = if ref_override is .Some(v) { v.clone() } else { inline_ref }
+    let raw_sub = if subdir_override is .Some(v) { v.clone() } else { inline_subdir }
+    let final_sub = validate_clean_subdir(raw_sub)?
+    let clean_repo = if repo.ends_with(".git") {
+        slice_owned(repo, 0, repo.len() - 4)
+    } else {
+        repo
+    }
+    let url = "https://$host/$owner/$clean_repo.git"
+    SourceSpec.Git { url, subdir: final_sub, ref_name: final_ref }
+}
+
+priv fn split_git_url_subdir(body: str) -> (str, str) {
+    // Skip scheme's `://` if present when looking for `//subdir`
+    let search_from: u64 = 0
+    let scheme_pos = body.find("://") catch { NotFound { .. } => 0u64 }
+    if body.contains("://") {
+        search_from = scheme_pos + 3
+    }
+    let found = body.find_from("//", search_from) catch { NotFound { .. } => body.len() }
+    if found < body.len() {
+        let url = slice_owned(body, 0, found)
+        let sub = slice_owned(body, found + 2, body.len())
+        (url, sub)
+    } else {
+        (body.clone(), "")
+    }
+}
+
+priv fn parse_git_url(raw_url: str, ref_override: Option<str>, subdir_override: Option<str>) -> SourceSpec fails { zpkg.error.ZpkgError } {
+    let stripped = if raw_url.starts_with("git+") {
+        slice_owned(raw_url, 4, raw_url.len())
+    } else {
+        raw_url.clone()
+    }
+    let (body, inline_ref) = split_ref(stripped)
+    let (url, inline_subdir) = split_git_url_subdir(body)
+    // Verify URL actually has a host/path after scheme
+    if url == "https://" || url == "http://" || url == "ssh://" || url == "git@" || url.len() < 8 {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "incomplete git URL: '$raw_url'" }
+    }
+    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("ssh://") {
+        let scheme_end = (url.find("://") catch { NotFound { .. } => 0u64 }) + 3
+        let after = slice_owned(url, scheme_end, url.len())
+        if !after.contains("/") || after.starts_with("/") {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "git URL missing repository path: '$raw_url'" }
+        }
+    }
+    let final_ref = if ref_override is .Some(v) { v.clone() } else { inline_ref }
+    let raw_sub = if subdir_override is .Some(v) { v.clone() } else { inline_subdir }
+    let final_sub = validate_clean_subdir(raw_sub)?
+    SourceSpec.Git { url, subdir: final_sub, ref_name: final_ref }
+}
+
+pub fn parse_source(
+    raw: str,
+    ref_override: Option<str>,
+    subdir_override: Option<str>,
+    home_env: Option<str>,
+) -> SourceSpec fails { zpkg.error.ZpkgError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "source specifier cannot be empty" }
+    }
+    // 1. Local paths
+    if s.starts_with("./") || s.starts_with("../") || s == "." || s == ".." || s.starts_with("/") {
+        return SourceSpec.Local { path: s }
+    }
+    if s == "~" || s.starts_with("~/") {
+        let home = if home_env is .Some(h) { h.clone() } else { "" }
+        if home.is_empty() {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "cannot expand '~' without HOME environment variable" }
+        }
+        let expanded = if s == "~" {
+            home
+        } else {
+            let tail = slice_owned(s, 2, s.len())
+            std.path.join(home, tail)
+        }
+        return SourceSpec.Local { path: expanded }
+    }
+    if s.starts_with("file://") {
+        let path = slice_owned(s, 7, s.len())
+        if path.is_empty() {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "empty path in file:// source" }
+        }
+        return SourceSpec.Local { path }
+    }
+    // 2. Git host shorthands
+    if s.starts_with("gh:") {
+        return parse_shorthand("github.com", slice_owned(s, 3, s.len()), ref_override, subdir_override)?
+    }
+    if s.starts_with("github:") {
+        return parse_shorthand("github.com", slice_owned(s, 7, s.len()), ref_override, subdir_override)?
+    }
+    if s.starts_with("gl:") {
+        return parse_shorthand("gitlab.com", slice_owned(s, 3, s.len()), ref_override, subdir_override)?
+    }
+    if s.starts_with("gitlab:") {
+        return parse_shorthand("gitlab.com", slice_owned(s, 7, s.len()), ref_override, subdir_override)?
+    }
+    if s.starts_with("cb:") {
+        return parse_shorthand("codeberg.org", slice_owned(s, 3, s.len()), ref_override, subdir_override)?
+    }
+    if s.starts_with("codeberg:") {
+        return parse_shorthand("codeberg.org", slice_owned(s, 9, s.len()), ref_override, subdir_override)?
+    }
+    // 3. Full Git URLs
+    if s.starts_with("https://") || s.starts_with("http://") || s.starts_with("ssh://") || s.starts_with("git@") || s.starts_with("git+") {
+        return parse_git_url(s, ref_override, subdir_override)?
+    }
+    // 4. Tap alias: `<name>[#ref]` or `<tap>/<name>[#ref]`
+    let (body, inline_ref) = split_ref(s)
+    let final_ref = if ref_override is .Some(v) { v.clone() } else { inline_ref }
+    let final_sub = validate_clean_subdir(if subdir_override is .Some(v) { v.clone() } else { "" })?
+    if body.contains(":") {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "unknown source scheme in '$s'" }
+    }
+    let parts = body.split("/")
+    if parts.len() == 1 {
+        let name = parts[0].clone()
+        if name.is_empty() {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "empty stack name in '$s'" }
+        }
+        return SourceSpec.Tap { tap: .None, name, ref_name: final_ref, subdir: final_sub }
+    }
+    if parts.len() == 2 {
+        let tap = parts[0].clone()
+        let name = parts[1].clone()
+        if tap.is_empty() || name.is_empty() {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid tap/stack alias '$s'" }
+        }
+        return SourceSpec.Tap { tap: .Some(tap), name, ref_name: final_ref, subdir: final_sub }
+    }
+    fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid source specifier '$s'" }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+pub fn normalize_git_url(url: str) -> str {
+    let s = url.trim()
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    let trimmed = slice_owned(s, 0, end)
+    let no_git = if trimmed.ends_with(".git") {
+        slice_owned(trimmed, 0, trimmed.len() - 4)
+    } else {
+        trimmed
+    }
+    // Lowercase scheme and host up to first `/` after `://`
+    if no_git.contains("://") {
+        let scheme_pos = no_git.find("://") catch { NotFound { .. } => 0u64 }
+        let host_start = scheme_pos + 3
+        let host_end = no_git.find_from("/", host_start) catch { NotFound { .. } => no_git.len() }
+        let out = std.bytes.Bytes.with_capacity(no_git.len())
+        let raw = std.bytes.of_str(no_git)
+        let v = raw.view_of()
+        for i in 0..host_end {
+            out.push_byte(ascii_lower_byte(v[i]))
+        }
+        if host_end < no_git.len() {
+            out.push_bytes(v[host_end..no_git.len()])
+        }
+        return out.to_str() catch { std.Malformed { .. } => no_git.clone() }
+    }
+    no_git
+}
+
+pub fn is_commit_sha(s: str) -> bool {
+    if s.len() != 40 {
+        return false
+    }
+    for i in 0..40u64 {
+        let b = s.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_lo = b >= 97u8 && b <= 102u8
+        let is_hi = b >= 65u8 && b <= 70u8
+        if !is_digit && !is_lo && !is_hi {
+            return false
+        }
+    }
+    true
+}
+
+pub fn resolve_child_source(
+    parent: SourceSpec,
+    parent_dir: str,
+    child_raw: str,
+    home_env: Option<str>,
+) -> SourceSpec fails { zpkg.error.ZpkgError } {
+    let trimmed = child_raw.trim()
+    let is_rel = trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed == "." || trimmed == ".."
+    if !is_rel {
+        return parse_source(trimmed, .None, .None, home_env)?
+    }
+    match parent {
+        .Local { .. } => {
+            let joined = std.path.normalize(std.path.join(parent_dir, trimmed))
+            SourceSpec.Local { path: joined }
+        }
+        .Git { url, subdir, ref_name } => {
+            let combined = if subdir.is_empty() {
+                trimmed
+            } else {
+                "$subdir/$trimmed"
+            }
+            let clean_sub = validate_clean_subdir(combined)?
+            SourceSpec.Git { url: url.clone(), subdir: clean_sub, ref_name: ref_name.clone() }
+        }
+        .Tap { .. } => {
+            let joined = std.path.normalize(std.path.join(parent_dir, trimmed))
+            SourceSpec.Local { path: joined }
+        }
+    }
+}
