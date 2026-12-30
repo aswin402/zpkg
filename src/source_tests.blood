@@ -1,0 +1,185 @@
+namespace zpkg.source
+
+priv fn init_test_git_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = git_run(["init", "-b", "main"], dir)?
+    let _ = git_run(["config", "user.email", "test@zpkg.local"], dir)?
+    let _ = git_run(["config", "user.name", "zpkg-test"], dir)?
+}
+
+priv fn git_commit_all(dir: str, msg: str) -> str needs { std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let _ = git_run(["add", "-A"], dir)?
+    let _ = git_run(["commit", "-m", msg.clone()], dir)?
+    git_run(["rev-parse", "HEAD"], dir)?.trim()
+}
+
+test "resolves local git repo, checks out tag, and advances semver tag skipping prerelease" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_src_semver_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let repo = tmp.join("upstream")?
+        init_test_git_repo(repo)?
+        std.sys.Fs.write_atomic(std.path.join(repo, "stack.toml"), std.bytes.of_str("name = \"demo\"\nversion = \"0.1.0\"\n").view_of())?
+        let rev1 = git_commit_all(repo, "v0.1.0")?
+        let _ = git_run(["tag", "v0.1.0"], repo)?
+
+        std.sys.Fs.write_atomic(std.path.join(repo, "stack.toml"), std.bytes.of_str("name = \"demo\"\nversion = \"0.2.0\"\n").view_of())?
+        let rev2 = git_commit_all(repo, "v0.2.0")?
+        let _ = git_run(["tag", "v0.2.0"], repo)?
+
+        std.sys.Fs.write_atomic(std.path.join(repo, "stack.toml"), std.bytes.of_str("name = \"demo\"\nversion = \"0.3.0-rc.1\"\n").view_of())?
+        let rev3 = git_commit_all(repo, "v0.3.0-rc.1")?
+        let _ = git_run(["tag", "v0.3.0-rc.1"], repo)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let spec = zpkg.source_parse.parse_source("git+file://$repo#v0.1.0", .None, .None, .None)?
+        let resolved = resolve_source(spec, cfg, false)?
+        assert resolved.rev == rev1
+        assert resolved.ref_name == "v0.1.0"
+        assert !resolved.trusted
+        assert std.sys.Fs.exists(std.path.join(resolved.stack_dir, "stack.toml"))?
+
+        // Bare update from v0.1.0 skips prerelease -> v0.2.0
+        let (next_ref, next_rev) = resolve_upstream_target_ref(resolved.repo_dir, "v0.1.0", rev1, false, false)?
+        assert next_ref == "v0.2.0"
+        assert next_rev == rev2
+
+        // With allow_prerelease -> v0.3.0-rc.1
+        let (pre_ref, pre_rev) = resolve_upstream_target_ref(resolved.repo_dir, "v0.1.0", rev1, false, true)?
+        assert pre_ref == "v0.3.0-rc.1"
+        assert pre_rev == rev3
+
+        // Pinned 40-char SHA stays pinned
+        let (pin_ref, pin_rev) = resolve_upstream_target_ref(resolved.repo_dir, rev1, rev1, false, false)?
+        assert pin_ref == rev1
+        assert pin_rev == rev1
+    }
+}
+
+test "offline mode rejects uncached git source and succeeds when cached" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_src_offline_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let repo = tmp.join("upstream")?
+        init_test_git_repo(repo)?
+        std.sys.Fs.write_atomic(std.path.join(repo, "stack.toml"), std.bytes.of_str("name = \"demo\"\nversion = \"0.1.0\"\n").view_of())?
+        let rev1 = git_commit_all(repo, "init")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let spec = zpkg.source_parse.parse_source("git+file://$repo#main", .None, .None, .None)?
+
+        // Uncached + offline must fail OfflineMiss
+        let miss = try resolve_source(spec.clone(), cfg, true)
+        assert miss.is_err()
+
+        // Online caches it
+        let ok1 = resolve_source(spec.clone(), cfg, false)?
+        assert ok1.rev == rev1
+
+        // Now offline succeeds from cache
+        let ok2 = resolve_source(spec, cfg, true)?
+        assert ok2.rev == rev1
+    }
+}
+
+test "snapshot save and load round-trips text and binary files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_snap_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let files = std.OrderedMap.new<str, SnapshotFile>()
+        files.insert("src/main.blood", SnapshotFile {
+            bytes: std.bytes.of_str("pub fn main() {}\n"),
+            is_binary: false,
+            executable: false,
+            mode: zpkg.manifest.MergeMode.Replace,
+        })
+        let bin: Vec<u8> = [0x00u8, 0x01u8, 0xffu8, 0x7fu8]
+        files.insert("scripts/run.sh", SnapshotFile {
+            bytes: move bin,
+            is_binary: true,
+            executable: true,
+            mode: zpkg.manifest.MergeMode.Append,
+        })
+
+        let digest = save_snapshot(cfg, files)?
+        assert digest.starts_with("blake3:")
+
+        let loaded_opt = load_snapshot(cfg, digest)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.len() == 2
+        let f1 = loaded.get("src/main.blood")?
+        assert !f1.is_binary
+        assert !f1.executable
+        assert std.text.from_utf8(f1.bytes)? == "pub fn main() {}\n"
+        let f2 = loaded.get("scripts/run.sh")?
+        assert f2.is_binary
+        assert f2.executable
+        assert f2.mode == zpkg.manifest.MergeMode.Append
+        assert f2.bytes.len() == 4
+        assert f2.bytes[2] == 0xffu8
+    }
+}
+
+test "cache clean prunes repos by default and spares active project snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cache_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let files1 = std.OrderedMap.new<str, SnapshotFile>()
+        files1.insert("a.txt", SnapshotFile { bytes: std.bytes.of_str("one"), is_binary: false, executable: false, mode: zpkg.manifest.MergeMode.Replace })
+        let snap_active = save_snapshot(cfg, files1)?
+
+        let files2 = std.OrderedMap.new<str, SnapshotFile>()
+        files2.insert("b.txt", SnapshotFile { bytes: std.bytes.of_str("two"), is_binary: false, executable: false, mode: zpkg.manifest.MergeMode.Replace })
+        let snap_orphan = save_snapshot(cfg, files2)?
+
+        // Create a dummy repo cache entry
+        let dummy_repo = std.path.join(cfg.repos_dir(), "deadbeef")
+        std.sys.Fs.make_dir_all(dummy_repo)?
+        std.sys.Fs.write_atomic(std.path.join(dummy_repo, "x"), std.bytes.of_str("hi").view_of())?
+
+        // Create a project dir referencing snap_active
+        let proj = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+        let lock = zpkg.manifest.ProjectLock {
+            schema_version: 1,
+            project_name: "proj",
+            applied: [
+                zpkg.manifest.AppliedEntry {
+                    id: "demo",
+                    kind: zpkg.manifest.StackKind.Project,
+                    source: "./demo",
+                    tap: "",
+                    ref_name: "",
+                    rev: "",
+                    subdir: "",
+                    stack_version: "0.1.0",
+                    base_snapshot: snap_active.clone(),
+                    answers: std.OrderedMap.new<str, str>(),
+                    layers: [],
+                    files: std.OrderedMap.new<str, zpkg.manifest.TrackedFile>(),
+                },
+            ],
+        }
+        std.sys.Fs.write_atomic(std.path.join(proj, "zpkg.json"), std.bytes.of_str(zpkg.manifest.encode_project_lock(lock)).view_of())?
+
+        // Default clean: repos only
+        let (r1, s1) = clean_cache(cfg, true, false, false, proj)?
+        assert r1 == 1
+        assert s1 == 0
+        assert load_snapshot(cfg, snap_active)?.is_some()
+        assert load_snapshot(cfg, snap_orphan)?.is_some()
+
+        // Snapshot clean without force: spares active project snapshot, removes orphan
+        let (r2, s2) = clean_cache(cfg, false, true, false, proj)?
+        assert r2 == 0
+        assert s2 == 1
+        assert load_snapshot(cfg, snap_active)?.is_some()
+        assert load_snapshot(cfg, snap_orphan)?.is_none()
+    }
+}

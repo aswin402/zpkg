@@ -1,0 +1,247 @@
+namespace zpkg.tap
+
+@derive(std.Eq, std.Show)
+pub struct TapStackHit {
+    pub tap_name: str,
+    pub entry: zpkg.manifest.CatalogEntry,
+    pub score: i64,
+}
+
+priv fn tap_root_path(cfg: zpkg.config.GlobalConfig, tap: zpkg.config.TapConfig) -> str {
+    let s = tap.source.trim()
+    if s.starts_with("./") || s.starts_with("../") || s.starts_with("/") || s.starts_with("file://") {
+        if s.starts_with("file://") {
+            let raw = std.bytes.of_str(s)
+            let out = std.bytes.Bytes.with_capacity(raw.len() - 7)
+            out.push_bytes(raw.view_of()[7..raw.len()])
+            return out.to_str() catch { std.Malformed { .. } => s }
+        }
+        return s
+    }
+    std.path.join(cfg.taps_dir(), tap.name)
+}
+
+priv fn load_tap_catalog(tap_dir: str) -> zpkg.manifest.TapCatalog needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let cpath = std.path.join(tap_dir, "catalog.toml")
+    let raw = std.sys.Fs.read(cpath) catch {
+        e => fail zpkg.error.io_err("read catalog.toml in '$tap_dir'", e)
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: cpath, msg: "catalog.toml is not valid UTF-8" }
+    }
+    zpkg.manifest.parse_catalog_toml(text, cpath)?
+}
+
+pub fn tap_add(
+    mut cfg: zpkg.config.GlobalConfig,
+    name: str,
+    raw_source: str,
+    trusted: bool,
+    offline: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+    let clean_name = name.trim()
+    if clean_name.is_empty() || clean_name.contains("/") || clean_name.contains("..") {
+        fail zpkg.error.ZpkgError.TapError { msg: "invalid tap name '$name'" }
+    }
+    for existing in cfg.taps {
+        if existing.name == clean_name {
+            fail zpkg.error.ZpkgError.TapError { msg: "tap '$clean_name' already exists (remove it first)" }
+        }
+    }
+    let home_env = std.sys.Env.var("HOME")
+    let spec = zpkg.source_parse.parse_source(raw_source, .None, .None, home_env)?
+    match spec {
+        .Local { path } => {
+            let resolved = std.sys.Fs.resolve(path) catch {
+                e => fail zpkg.error.io_err("resolve local tap '$path'", e)
+            }
+            let _ = load_tap_catalog(resolved)?
+            cfg.taps.push(zpkg.config.TapConfig { name: clean_name, source: resolved, trusted: true })
+            zpkg.config.save(cfg)?
+        }
+        .Git { url, ref_name, .. } => {
+            if offline {
+                fail zpkg.error.ZpkgError.OfflineMiss { msg: "cannot clone tap '$clean_name' from '$url' in offline mode" }
+            }
+            std.sys.Fs.make_dir_all(cfg.taps_dir()) catch {
+                e => fail zpkg.error.io_err("create taps dir", e)
+            }
+            let dest = std.path.join(cfg.taps_dir(), clean_name)
+            let _ = try std.sys.Fs.remove_tree(dest)
+            let clone_args: Vec<str> = if ref_name.is_empty() {
+                ["clone", url.clone(), dest.clone()]
+            } else {
+                ["clone", "--branch", ref_name.clone(), url.clone(), dest.clone()]
+            }
+            let _ = zpkg.source.git_run(clone_args, "")?
+            let _ = load_tap_catalog(dest) catch {
+                e => {
+                    let _ = try std.sys.Fs.remove_tree(dest)
+                    fail e
+                }
+            }
+            cfg.taps.push(zpkg.config.TapConfig { name: clean_name, source: raw_source.trim(), trusted })
+            zpkg.config.save(cfg)?
+        }
+        _ => fail zpkg.error.ZpkgError.TapError { msg: "tap source must be a Git URL/shorthand or local directory: '$raw_source'" },
+    }
+}
+
+pub fn tap_update(
+    cfg: zpkg.config.GlobalConfig,
+    name_opt: Option<str>,
+    offline: bool,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    if offline {
+        fail zpkg.error.ZpkgError.OfflineMiss { msg: "cannot update taps in offline mode" }
+    }
+    let updated: Vec<str> = []
+    let found_target = false
+    for tap in cfg.taps {
+        if name_opt is .Some(want) {
+            if tap.name != want {
+                continue
+            }
+            found_target = true
+        }
+        let dir = tap_root_path(cfg, tap)
+        let is_git = std.sys.Fs.exists(std.path.join(dir, ".git")) catch { _ => false }
+        if is_git {
+            let _ = zpkg.source.git_run(["-C", dir.clone(), "fetch", "--all", "--prune", "--tags"], "")?
+            let _ = zpkg.source.git_run(["-C", dir.clone(), "pull", "--ff-only"], "")?
+        }
+        let _ = load_tap_catalog(dir)?
+        updated.push(tap.name.clone())
+    }
+    if name_opt is .Some(want) {
+        if !found_target {
+            fail zpkg.error.ZpkgError.TapError { msg: "tap '$want' not found" }
+        }
+    }
+    updated
+}
+
+pub fn tap_remove(
+    mut cfg: zpkg.config.GlobalConfig,
+    name: str,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let found = false
+    let kept: Vec<zpkg.config.TapConfig> = []
+    for tap in cfg.taps {
+        if tap.name == name {
+            found = true
+            let cloned_dir = std.path.join(cfg.taps_dir(), name)
+            let _ = try std.sys.Fs.remove_tree(cloned_dir)
+        } else {
+            kept.push(tap.clone())
+        }
+    }
+    if !found {
+        fail zpkg.error.ZpkgError.TapError { msg: "tap '$name' not found" }
+    }
+    cfg.taps = move kept
+    zpkg.config.save(cfg)?
+}
+
+priv fn has_category(cats: Vec<str>, want: str) -> bool {
+    for c in cats {
+        if c == want {
+            return true
+        }
+    }
+    false
+}
+
+pub fn list_stacks(
+    cfg: zpkg.config.GlobalConfig,
+    tap_filter: Option<str>,
+    kind_filter: Option<zpkg.manifest.StackKind>,
+    cat_filter: Option<str>,
+    query: Option<str>,
+) -> Vec<TapStackHit> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let candidates: Vec<TapStackHit> = []
+    for tap in cfg.taps {
+        if tap_filter is .Some(tf) {
+            if tap.name != tf {
+                continue
+            }
+        }
+        let dir = tap_root_path(cfg, tap)
+        let cat = load_tap_catalog(dir)?
+        for entry in cat.stacks {
+            if kind_filter is .Some(kf) {
+                if entry.kind != kf {
+                    continue
+                }
+            }
+            if cat_filter is .Some(cf) {
+                if !has_category(entry.categories, cf) {
+                    continue
+                }
+            }
+            candidates.push(TapStackHit { tap_name: tap.name.clone(), entry: entry.clone(), score: 0i64 })
+        }
+    }
+    let q = if query is .Some(qs) { qs.trim() } else { "" }
+    if q.is_empty() {
+        return candidates
+    }
+    let lines: Vec<str> = []
+    for hit in candidates {
+        let cats = std.text.join(hit.entry.categories, " ")
+        lines.push("${hit.tap_name}/${hit.entry.name} ${hit.entry.description} $cats")
+    }
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let ranked = matcher.rank_lines(q, lines.view_of(), candidates.len(), fuzzy.QueryMode.Fuzzy)
+    let out: Vec<TapStackHit> = []
+    for r in ranked {
+        let h = candidates[r.index]
+        out.push(TapStackHit { tap_name: h.tap_name.clone(), entry: h.entry.clone(), score: r.score })
+    }
+    out
+}
+
+pub fn lookup_in_taps(
+    cfg: zpkg.config.GlobalConfig,
+    tap_opt: Option<str>,
+    name: str,
+) -> (zpkg.config.TapConfig, zpkg.manifest.CatalogEntry, str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let matches: Vec<(zpkg.config.TapConfig, zpkg.manifest.CatalogEntry, str)> = []
+    for tap in cfg.taps {
+        if tap_opt is .Some(want_tap) {
+            if tap.name != want_tap {
+                continue
+            }
+        }
+        let dir = tap_root_path(cfg, tap)
+        let cat = load_tap_catalog(dir)?
+        for entry in cat.stacks {
+            if entry.name == name {
+                matches.push((tap.clone(), entry.clone(), dir.clone()))
+            }
+        }
+    }
+    if matches.is_empty() {
+        if tap_opt is .Some(t) {
+            fail zpkg.error.ZpkgError.TapError { msg: "stack '$name' not found in tap '$t'" }
+        }
+        if cfg.taps.is_empty() {
+            fail zpkg.error.ZpkgError.TapError {
+                msg: "stack '$name' not found (no taps registered — run 'zpkg tap add <name> <source>' or pass a local/Git source directly)",
+            }
+        }
+        fail zpkg.error.ZpkgError.TapError { msg: "stack '$name' not found in any registered tap" }
+    }
+    if matches.len() > 1 {
+        let names: Vec<str> = []
+        for m in matches {
+            names.push("${m.0.name}/${m.1.name}")
+        }
+        let joined = std.text.join(names, ", ")
+        fail zpkg.error.ZpkgError.Ambiguous {
+            msg: "stack '$name' matches multiple taps ($joined) — specify <tap>/<name>",
+        }
+    }
+    let m = matches[0]
+    (m.0.clone(), m.1.clone(), m.2.clone())
+}

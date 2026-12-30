@@ -1,0 +1,147 @@
+namespace zpkg.tap
+
+priv fn setup_tap_repo(dir: str, catalog_toml: str) needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = zpkg.source.git_run(["init", "-b", "main"], dir)?
+    let _ = zpkg.source.git_run(["config", "user.email", "test@zpkg.local"], dir)?
+    let _ = zpkg.source.git_run(["config", "user.name", "zpkg-test"], dir)?
+    std.sys.Fs.write_atomic(std.path.join(dir, "catalog.toml"), std.bytes.of_str(catalog_toml).view_of())?
+    let stack_dir = std.path.join(std.path.join(dir, "stacks"), "blood-cli")
+    std.sys.Fs.make_dir_all(stack_dir)?
+    std.sys.Fs.write_atomic(std.path.join(stack_dir, "stack.toml"), std.bytes.of_str("name = \"blood-cli\"\nversion = \"0.1.0\"\n").view_of())?
+    let _ = zpkg.source.git_run(["add", "-A"], dir)?
+    let _ = zpkg.source.git_run(["commit", "-m", "init tap"], dir)?
+}
+
+test "tap add, list with fuzzy query, update, and remove" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_crud_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let tap_repo = tmp.join("tap_upstream")?
+        let cat1 = """
+name = "core"
+description = "Core stacks"
+
+[[stacks]]
+name = "blood-cli"
+kind = "project"
+description = "Native Blood CLI"
+categories = ["blood", "cli"]
+source = "./stacks/blood-cli"
+
+[[stacks]]
+name = "docker-layer"
+kind = "layer"
+description = "Dockerfile addon"
+categories = ["ops"]
+source = "./stacks/blood-cli"
+"""
+        setup_tap_repo(tap_repo, cat1)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        tap_add(mut cfg, "core", "git+file://$tap_repo", false, false)?
+        assert cfg.taps.len() == 1
+
+        // Fuzzy query matches blood-cli first
+        let hits = list_stacks(cfg, .None, .None, .None, .Some("bld"))?
+        assert hits.len() >= 1
+        assert hits[0].entry.name == "blood-cli"
+
+        // Kind filter
+        let layers_only = list_stacks(cfg, .None, .Some(zpkg.manifest.StackKind.Layer), .None, .None)?
+        assert layers_only.len() == 1
+        assert layers_only[0].entry.name == "docker-layer"
+
+        // Update upstream tap with a 3rd stack
+        let cat2 = "$cat1\n[[stacks]]\nname = \"web-api\"\ndescription = \"API\"\nsource = \"./stacks/blood-cli\"\n"
+        std.sys.Fs.write_atomic(std.path.join(tap_repo, "catalog.toml"), std.bytes.of_str(cat2).view_of())?
+        let _ = zpkg.source.git_run(["add", "-A"], tap_repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "add web-api"], tap_repo)?
+
+        let updated = tap_update(cfg, .None, false)?
+        assert updated.len() == 1
+        let all_after = list_stacks(cfg, .None, .None, .None, .None)?
+        assert all_after.len() == 3
+
+        tap_remove(mut cfg, "core")?
+        assert cfg.taps.is_empty()
+    }
+}
+
+test "ambiguous stack name across two taps fails with Ambiguous error" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_ambig_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let cat = """
+name = "t"
+[[stacks]]
+name = "shared"
+source = "./stacks/blood-cli"
+"""
+        let repo1 = tmp.join("tap1")?
+        let repo2 = tmp.join("tap2")?
+        setup_tap_repo(repo1, cat)?
+        setup_tap_repo(repo2, cat)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        tap_add(mut cfg, "t1", "git+file://$repo1", false, false)?
+        tap_add(mut cfg, "t2", "git+file://$repo2", false, false)?
+
+        let ambig = try lookup_in_taps(cfg, .None, "shared")
+        match ambig {
+            .Err(zpkg.error.ZpkgError.Ambiguous { msg }) => {
+                assert msg.contains("t1/shared")
+                assert msg.contains("t2/shared")
+            }
+            _ => assert false,
+        }
+
+        // Explicit tap disambiguates
+        let (tcfg, entry, _) = lookup_in_taps(cfg, .Some("t2"), "shared")?
+        assert tcfg.name == "t2"
+        assert entry.name == "shared"
+    }
+}
+
+test "trusted tap pointing to external URL does not mark external source trusted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_trust_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let ext_repo = tmp.join("external_stack")?
+        std.sys.Fs.make_dir_all(ext_repo)?
+        let _ = zpkg.source.git_run(["init", "-b", "main"], ext_repo)?
+        let _ = zpkg.source.git_run(["config", "user.email", "test@zpkg.local"], ext_repo)?
+        let _ = zpkg.source.git_run(["config", "user.name", "zpkg-test"], ext_repo)?
+        std.sys.Fs.write_atomic(std.path.join(ext_repo, "stack.toml"), std.bytes.of_str("name = \"ext\"\nversion = \"0.1.0\"\n").view_of())?
+        let _ = zpkg.source.git_run(["add", "-A"], ext_repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "ext init"], ext_repo)?
+
+        let tap_repo = tmp.join("trusted_tap")?
+        let cat = """
+name = "trusted-tap"
+[[stacks]]
+name = "internal"
+source = "./stacks/blood-cli"
+[[stacks]]
+name = "external"
+source = "git+file://$ext_repo"
+"""
+        setup_tap_repo(tap_repo, cat)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        tap_add(mut cfg, "trusted-tap", "git+file://$tap_repo", true, false)?
+
+        // Internal stack inside trusted tap IS trusted
+        let spec_in = zpkg.source_parse.parse_source("trusted-tap/internal", .None, .None, .None)?
+        let res_in = zpkg.source.resolve_source(spec_in, cfg, false)?
+        assert res_in.trusted == true
+
+        // External URL referenced by trusted tap is NOT trusted
+        let spec_ext = zpkg.source_parse.parse_source("trusted-tap/external", .None, .None, .None)?
+        let res_ext = zpkg.source.resolve_source(spec_ext, cfg, false)?
+        assert res_ext.trusted == false
+    }
+}
