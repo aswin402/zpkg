@@ -1,7 +1,8 @@
 Package {
     name: "zpkg"
     entry: "zpkg.main"
-    caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Tty]
+    ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "toml", source: .Blood }
         Dep {
@@ -24,5 +25,9 @@ Package {
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "semver", source: .Blood }
         Dep { name: "regex", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
 }
