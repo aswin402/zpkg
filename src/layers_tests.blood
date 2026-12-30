@@ -1,0 +1,276 @@
+namespace zpkg.layers
+
+priv fn write_file_str(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(p) {
+        std.sys.Fs.make_dir_all(p)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+test "composes base layer and child stack with json_merge, append, and replace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_comp_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let base_dir = tmp.join("base")?
+        write_file_str(std.path.join(base_dir, "stack.toml"), """
+name = "base"
+version = "0.1.0"
+kind = "layer"
+
+[[vars]]
+name = "app"
+default = "demo"
+""")?
+        write_file_str(std.path.join(base_dir, "template/package.json"), r#"{"name": "{{ app }}", "scripts": {"dev": "vite"}, "deps": {"a": "1"}}"#)?
+        write_file_str(std.path.join(base_dir, "template/.gitignore"), "node_modules/\ndist/\n")?
+        write_file_str(std.path.join(base_dir, "template/README.md"), "base readme\n")?
+
+        let child_dir = tmp.join("child")?
+        write_file_str(std.path.join(child_dir, "stack.toml"), """
+name = "child"
+version = "0.2.0"
+
+[[layers]]
+source = "../base"
+[layers.vars]
+app = "{{ project_name }}"
+
+[[vars]]
+name = "project_name"
+default = "my-app"
+
+[[files]]
+glob = "package.json"
+merge = "json_merge"
+
+[[files]]
+glob = ".gitignore"
+merge = "append"
+""")?
+        write_file_str(std.path.join(child_dir, "template/package.json"), r#"{"scripts": {"build": "vite build"}, "deps": {"b": "2"}}"#)?
+        write_file_str(std.path.join(child_dir, "template/.gitignore"), "dist/\n.env\n")?
+        write_file_str(std.path.join(child_dir, "template/README.md"), "# {{ project_name }}\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let spec = zpkg.source_parse.parse_source(child_dir, .None, .None, .None)?
+        let resolved = zpkg.source.resolve_source(spec, cfg, false)?
+
+        let cli_vars = std.OrderedMap.new<str, str>()
+        cli_vars.insert("project_name", "awesome")
+        let composed = compose_stack(resolved, cli_vars, { _, _ => .None }, cfg, false)?
+
+        assert composed.layers.len() == 1
+        assert composed.layers[0].id == "base"
+
+        // README replaced
+        let readme = std.text.from_utf8(composed.files.get("README.md")?.bytes)?
+        assert readme == "# awesome\n"
+
+        // .gitignore appended cleanly without duplicating dist/
+        let gi = std.text.from_utf8(composed.files.get(".gitignore")?.bytes)?
+        assert gi.contains("node_modules/")
+        assert gi.contains("dist/")
+        assert gi.contains(".env")
+
+        // package.json deep-merged
+        let pkg_str = std.text.from_utf8(composed.files.get("package.json")?.bytes)?
+        let pkg_val = std.json.Value.parse(pkg_str)?
+        let .Some(name_v) = pkg_val.get_view("name") else { assert false; return }
+        assert name_v.as_str() == .Some("awesome")
+        let .Some(scripts) = pkg_val.get_view("scripts") else { assert false; return }
+        let .Some(dev_v) = scripts.get_view("dev") else { assert false; return }
+        assert dev_v.as_str() == .Some("vite")
+        let .Some(build_v) = scripts.get_view("build") else { assert false; return }
+        assert build_v.as_str() == .Some("vite build")
+    }
+}
+
+test "detects layer dependency cycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_cyc_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let a_dir = tmp.join("a")?
+        let b_dir = tmp.join("b")?
+        write_file_str(std.path.join(a_dir, "stack.toml"), """
+name = "a"
+version = "0.1.0"
+[[layers]]
+source = "../b"
+""")?
+        write_file_str(std.path.join(b_dir, "stack.toml"), """
+name = "b"
+version = "0.1.0"
+[[layers]]
+source = "../a"
+""")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let resolved = zpkg.source.resolve_source(zpkg.source_parse.parse_source(a_dir, .None, .None, .None)?, cfg, false)?
+        let res = try compose_stack(resolved, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)
+        match res {
+            .Err(zpkg.error.ZpkgError.LayerCycle { trace }) => {
+                assert trace.contains("a")
+                assert trace.contains("b")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "deduplicates diamond layer dependency" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_dia_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let base_dir = tmp.join("base")?
+        write_file_str(std.path.join(base_dir, "stack.toml"), """
+name = "base"
+version = "0.1.0"
+kind = "layer"
+[[hooks]]
+phase = "post_create"
+name = "base-hook"
+command = "echo base"
+""")?
+        write_file_str(std.path.join(base_dir, "template/base.txt"), "base")?
+
+        let left_dir = tmp.join("left")?
+        write_file_str(std.path.join(left_dir, "stack.toml"), """
+name = "left"
+version = "0.1.0"
+kind = "layer"
+[[layers]]
+source = "../base"
+""")?
+        write_file_str(std.path.join(left_dir, "template/left.txt"), "left")?
+
+        let right_dir = tmp.join("right")?
+        write_file_str(std.path.join(right_dir, "stack.toml"), """
+name = "right"
+version = "0.1.0"
+kind = "layer"
+[[layers]]
+source = "../base"
+""")?
+        write_file_str(std.path.join(right_dir, "template/right.txt"), "right")?
+
+        let root_dir = tmp.join("root")?
+        write_file_str(std.path.join(root_dir, "stack.toml"), """
+name = "root"
+version = "0.1.0"
+[[layers]]
+source = "../left"
+[[layers]]
+source = "../right"
+""")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let resolved = zpkg.source.resolve_source(zpkg.source_parse.parse_source(root_dir, .None, .None, .None)?, cfg, false)?
+        let composed = compose_stack(resolved, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)?
+
+        assert composed.layers.len() == 3
+        assert composed.layers[0].id == "base"
+        assert composed.hooks.len() == 1
+        assert composed.hooks[0].hook.name == "base-hook"
+    }
+}
+
+test "rejects symlink inside template directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_sym_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let sdir = tmp.join("evil")?
+        write_file_str(std.path.join(sdir, "stack.toml"), "name = \"evil\"\nversion = \"0.1.0\"\n")?
+        std.sys.Fs.make_dir_all(std.path.join(sdir, "template"))?
+        std.sys.Fs.symlink("/etc/passwd", std.path.join(sdir, "template/leak"))?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let resolved = zpkg.source.resolve_source(zpkg.source_parse.parse_source(sdir, .None, .None, .None)?, cfg, false)?
+        let res = try compose_stack(resolved, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)
+        match res {
+            .Err(zpkg.error.ZpkgError.SymlinkRejected { path }) => {
+                assert path.contains("leak")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "local stack composing remote git layer keeps remote hook untrusted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_trust_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let remote_layer = tmp.join("remote_layer")?
+        std.sys.Fs.make_dir_all(remote_layer)?
+        let _ = zpkg.source.git_run(["init", "-b", "main"], remote_layer)?
+        let _ = zpkg.source.git_run(["config", "user.email", "t@t"], remote_layer)?
+        let _ = zpkg.source.git_run(["config", "user.name", "t"], remote_layer)?
+        write_file_str(std.path.join(remote_layer, "stack.toml"), """
+name = "remote-l"
+version = "0.1.0"
+kind = "layer"
+[[hooks]]
+phase = "post_create"
+name = "remote-hook"
+command = "echo remote"
+""")?
+        let _ = zpkg.source.git_run(["add", "-A"], remote_layer)?
+        let _ = zpkg.source.git_run(["commit", "-m", "init"], remote_layer)?
+
+        let local_root = tmp.join("local_root")?
+        write_file_str(std.path.join(local_root, "stack.toml"), """
+name = "local-root"
+version = "0.1.0"
+[[layers]]
+source = "git+file://$remote_layer"
+[[hooks]]
+phase = "post_create"
+name = "local-hook"
+command = "echo local"
+""")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let resolved = zpkg.source.resolve_source(zpkg.source_parse.parse_source(local_root, .None, .None, .None)?, cfg, false)?
+        let composed = compose_stack(resolved, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)?
+
+        assert composed.hooks.len() == 2
+        assert composed.hooks[0].hook.name == "remote-hook"
+        assert composed.hooks[0].trusted == false
+        assert composed.hooks[1].hook.name == "local-hook"
+        assert composed.hooks[1].trusted == true
+    }
+}
+
+test "conditional layer skipped when when_expr is false" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_when_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let opt_dir = tmp.join("ci")?
+        write_file_str(std.path.join(opt_dir, "stack.toml"), "name = \"ci\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        write_file_str(std.path.join(opt_dir, "template/ci.yml"), "ci")?
+
+        let root_dir = tmp.join("root")?
+        write_file_str(std.path.join(root_dir, "stack.toml"), """
+name = "root"
+version = "0.1.0"
+[[vars]]
+name = "use_ci"
+type = "bool"
+default = false
+[[layers]]
+source = "../ci"
+when = "use_ci"
+""")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let resolved = zpkg.source.resolve_source(zpkg.source_parse.parse_source(root_dir, .None, .None, .None)?, cfg, false)?
+        let composed = compose_stack(resolved, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)?
+        assert composed.layers.is_empty()
+        assert composed.files.is_empty()
+    }
+}

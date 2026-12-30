@@ -1,0 +1,677 @@
+namespace zpkg.layers
+
+@derive(std.Eq, std.Show)
+pub struct VirtualFile {
+    pub bytes: Vec<u8>,
+    pub is_binary: bool,
+    pub executable: bool,
+    pub merge: zpkg.manifest.MergeMode,
+    pub origin_source: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PlannedInstall {
+    pub step: zpkg.manifest.InstallStep,
+    pub origin_source: str,
+    pub stack_name: str,
+    pub stack_version: str,
+    pub trusted: bool,
+    pub env_vars: std.OrderedMap<str, str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PlannedHook {
+    pub hook: zpkg.manifest.HookDef,
+    pub origin_source: str,
+    pub stack_name: str,
+    pub stack_version: str,
+    pub trusted: bool,
+    pub env_vars: std.OrderedMap<str, str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ComposedStack {
+    pub root_manifest: zpkg.manifest.StackManifest,
+    pub root_resolved: zpkg.source.ResolvedSource,
+    pub root_answers: std.OrderedMap<str, str>,
+    pub layers: Vec<zpkg.manifest.AppliedLayer>,
+    pub files: std.OrderedMap<str, VirtualFile>,
+    pub installs: Vec<PlannedInstall>,
+    pub hooks: Vec<PlannedHook>,
+}
+
+pub fn deep_json_merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    match (base, overlay) {
+        (.Object { keys: bkeys, values: bvals }, .Object { keys: okeys, values: ovals }) => {
+            let out = std.json.object()
+            let seen = Set.new<str>()
+            for i in 0..bkeys.len() {
+                let k = bkeys[i].clone()
+                let _ = seen.insert(k.clone())
+                // Check if overlay has the same key (last occurrence wins)
+                let found_idx: Option<u64> = .None
+                for j in 0..okeys.len() {
+                    if okeys[j] == k {
+                        found_idx = .Some(j)
+                    }
+                }
+                if found_idx is .Some(j) {
+                    let merged = deep_json_merge(bvals[i], ovals[j])
+                    out.push(k, merged)
+                } else {
+                    out.push(k, bvals[i].clone())
+                }
+            }
+            for j in 0..okeys.len() {
+                let k = okeys[j].clone()
+                if !seen.contains(k) {
+                    let _ = seen.insert(k.clone())
+                    out.push(k, ovals[j].clone())
+                }
+            }
+            out.finish()
+        }
+        (_, ov) => ov.clone(),
+    }
+}
+
+pub fn append_text(base: str, addition: str) -> str {
+    if addition.trim().is_empty() {
+        return base.clone()
+    }
+    if base.trim().is_empty() {
+        return addition.clone()
+    }
+    let existing = Set.new<str>()
+    for line in base.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            let _ = existing.insert(t)
+        }
+    }
+    let to_add: Vec<str> = []
+    for line in addition.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if !existing.contains(t) {
+            let _ = existing.insert(t)
+            to_add.push(line.clone())
+        }
+    }
+    if to_add.is_empty() {
+        return base.clone()
+    }
+    let out = base.clone()
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push(std.text.join(to_add, "\n"))
+    if addition.ends_with("\n") || base.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+pub fn validate_var_value(vdef: zpkg.manifest.VarDef, val: str) fails { zpkg.error.ZpkgError } {
+    if vdef.required && val.trim().is_empty() {
+        fail zpkg.error.ZpkgError.InvalidManifest {
+            path: "vars.${vdef.name}",
+            msg: "variable '${vdef.name}' is required and cannot be empty",
+        }
+    }
+    match vdef.var_type {
+        .Bool => {
+            if val != "true" && val != "false" {
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path: "vars.${vdef.name}",
+                    msg: "boolean variable '${vdef.name}' must be 'true' or 'false', got '$val'",
+                }
+            }
+        }
+        .Choice => {
+            let ok = false
+            for opt in vdef.options {
+                if opt == val {
+                    ok = true
+                    break
+                }
+            }
+            if !ok {
+                let allowed = std.text.join(vdef.options, ", ")
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path: "vars.${vdef.name}",
+                    msg: "invalid value '$val' for choice variable '${vdef.name}' (allowed: $allowed)",
+                }
+            }
+        }
+        .Str => {}
+    }
+    if !vdef.validate.is_empty() {
+        let m = regex.Matcher.compile(vdef.validate, regex.CompileOptions {}) catch {
+            e => fail zpkg.error.ZpkgError.InvalidManifest { path: "vars.${vdef.name}", msg: "invalid regex: $e" }
+        }
+        if !regex.is_match(m, val) {
+            fail zpkg.error.ZpkgError.InvalidManifest {
+                path: "vars.${vdef.name}",
+                msg: "value '$val' for '${vdef.name}' does not match pattern '${vdef.validate}'",
+            }
+        }
+    }
+}
+
+pub fn load_stack_manifest(stack_dir: str) -> zpkg.manifest.StackManifest needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let mpath = std.path.join(stack_dir, "stack.toml")
+    let raw = std.sys.Fs.read(mpath) catch {
+        e => fail zpkg.error.io_err("read stack.toml at '$mpath'", e)
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: mpath, msg: "stack.toml is not valid UTF-8" }
+    }
+    zpkg.manifest.parse_stack_toml(text, mpath)?
+}
+
+priv fn resolve_vars_for_stack(
+    manifest: zpkg.manifest.StackManifest,
+    scope_prefix: str,
+    passed_vars: std.OrderedMap<str, str>,
+    cli_vars: std.OrderedMap<str, str>,
+    prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
+) -> std.OrderedMap<str, str> fails { zpkg.error.ZpkgError } {
+    let resolved = std.OrderedMap.new<str, str>()
+    // Carry any undeclared cli_vars or passed_vars that don't have a scope dot
+    passed_vars.for_each { k, v =>
+        resolved.insert(k.clone(), v.clone())
+    }
+    for vdef in manifest.vars {
+        let scoped_key = if scope_prefix.is_empty() {
+            vdef.name.clone()
+        } else {
+            "$scope_prefix.${vdef.name}"
+        }
+        let val_opt: Option<str> = if cli_vars.get_cloned(scoped_key) is .Some(v) {
+            .Some(v)
+        } else if scope_prefix.is_empty() && cli_vars.get_cloned(vdef.name) is .Some(v) {
+            .Some(v)
+        } else if passed_vars.get_cloned(vdef.name) is .Some(v) {
+            .Some(v)
+        } else if prompt_fn(scope_prefix, vdef) is .Some(v) {
+            .Some(v)
+        } else if vdef.default_val is .Some(d) {
+            .Some(d.clone())
+        } else {
+            .None
+        }
+        let final_val = match val_opt {
+            .Some(v) => v,
+            .None => {
+                if vdef.required {
+                    fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: manifest.name.clone(),
+                        msg: "missing required variable '${vdef.name}' (pass --var ${scoped_key}=<value>)",
+                    }
+                }
+                ""
+            }
+        }
+        validate_var_value(vdef, final_val)?
+        resolved.insert(vdef.name.clone(), move final_val)
+    }
+    resolved
+}
+
+priv fn walk_template_rel_files(
+    base_dir: str,
+    rel_prefix: str,
+    mut out: Vec<(str, str, bool)>,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let cur_dir = if rel_prefix.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_prefix) }
+    let entries = std.sys.Fs.list(cur_dir) catch {
+        e => fail zpkg.error.io_err("list template dir '$cur_dir'", e)
+    }
+    // Sort names deterministically
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(cur_dir, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let st = std.sys.Fs.stat(full) catch {
+            e => fail zpkg.error.io_err("stat template entry '$full'", e)
+        }
+        match st.kind {
+            .Symlink => fail zpkg.error.ZpkgError.SymlinkRejected { path: full },
+            .Dir => walk_template_rel_files(base_dir, rel, mut out)?,
+            .File => {
+                let exec = (st.mode & 73u16) != 0u16
+                out.push((rel, full, exec))
+            }
+            .Other => {}
+        }
+    }
+}
+
+priv fn file_rule_for(
+    rules: Vec<zpkg.manifest.FileRule>,
+    rel_path: str,
+    vars: std.OrderedMap<str, str>,
+    stack_name: str,
+) -> (bool, zpkg.manifest.MergeMode) fails { zpkg.error.ZpkgError } {
+    let include = true
+    let merge = zpkg.manifest.MergeMode.Replace
+    for rule in rules {
+        if zpkg.glob.matches_glob(rule.glob, rel_path) {
+            if !rule.when_expr.is_empty() {
+                let ok = zpkg.template.eval_condition(rule.when_expr, vars, "$stack_name/stack.toml", 1)?
+                if !ok {
+                    include = false
+                }
+            }
+            if rule.merge is .Some(m) {
+                merge = m
+            }
+        }
+    }
+    (include, merge)
+}
+
+priv fn overlay_virtual_file(
+    mut files: std.OrderedMap<str, VirtualFile>,
+    rel_path: str,
+    incoming: VirtualFile,
+) fails { zpkg.error.ZpkgError } {
+    if files.get_cloned(rel_path) is .Some(existing) {
+        match incoming.merge {
+            .Replace => files.insert(rel_path.clone(), incoming.clone()),
+            .SkipIfExists => {}
+            .Append => {
+                if existing.is_binary || incoming.is_binary {
+                    fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: rel_path.clone(),
+                        msg: "cannot apply 'append' merge mode to binary file '$rel_path'",
+                    }
+                }
+                let base_s = std.text.from_utf8(existing.bytes) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing file is not valid UTF-8" }
+                }
+                let add_s = std.text.from_utf8(incoming.bytes) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay file is not valid UTF-8" }
+                }
+                let combined = append_text(base_s, add_s)
+                files.insert(rel_path.clone(), VirtualFile {
+                    bytes: std.bytes.of_str(combined),
+                    is_binary: false,
+                    executable: existing.executable || incoming.executable,
+                    merge: zpkg.manifest.MergeMode.Append,
+                    origin_source: incoming.origin_source.clone(),
+                })
+            }
+            .JsonMerge => {
+                let base_s = std.text.from_utf8(existing.bytes) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing JSON file is not valid UTF-8" }
+                }
+                let ov_s = std.text.from_utf8(incoming.bytes) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay JSON file is not valid UTF-8" }
+                }
+                let base_v = std.json.Value.parse(base_s) catch {
+                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "invalid base JSON in '$rel_path': $e" }
+                }
+                let ov_v = std.json.Value.parse(ov_s) catch {
+                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "invalid overlay JSON in '$rel_path': $e" }
+                }
+                let merged_v = deep_json_merge(base_v, ov_v)
+                let compact = merged_v.encode()
+                let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+                files.insert(rel_path.clone(), VirtualFile {
+                    bytes: std.bytes.of_str("$pretty\n"),
+                    is_binary: false,
+                    executable: existing.executable || incoming.executable,
+                    merge: zpkg.manifest.MergeMode.JsonMerge,
+                    origin_source: incoming.origin_source.clone(),
+                })
+            }
+        }
+    } else {
+        files.insert(rel_path.clone(), incoming.clone())
+    }
+}
+
+priv fn render_stack_template_into(
+    manifest: zpkg.manifest.StackManifest,
+    resolved: zpkg.source.ResolvedSource,
+    vars: std.OrderedMap<str, str>,
+    mut files: std.OrderedMap<str, VirtualFile>,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let tmpl_dir = std.path.join(resolved.stack_dir, manifest.template.root)
+    let has_tmpl = std.sys.Fs.exists(tmpl_dir) catch { _ => false }
+    if !has_tmpl {
+        return
+    }
+    let discovered: Vec<(str, str, bool)> = []
+    walk_template_rel_files(tmpl_dir, "", mut discovered)?
+    for item in discovered {
+        let raw_rel = item.0
+        let full_path = item.1
+        let executable = item.2
+        if zpkg.glob.matches_any(manifest.template.exclude.view_of(), raw_rel) {
+            continue
+        }
+        let rendered_rel = zpkg.template.render_rel_path(raw_rel, vars)?
+        if zpkg.glob.matches_any(manifest.template.exclude.view_of(), rendered_rel) {
+            continue
+        }
+        let (include, merge) = file_rule_for(manifest.files, rendered_rel, vars, manifest.name)?
+        if !include {
+            continue
+        }
+        let raw_bytes = std.sys.Fs.read(full_path) catch {
+            e => fail zpkg.error.io_err("read template file '$full_path'", e)
+        }
+        let skip_tpl = zpkg.glob.matches_any(manifest.template.skip.view_of(), raw_rel)
+            || zpkg.glob.matches_any(manifest.template.skip.view_of(), rendered_rel)
+            || zpkg.template.is_binary_bytes(raw_bytes.view_of())
+        let out_bytes: Vec<u8> = if skip_tpl {
+            move raw_bytes
+        } else {
+            let text = std.text.from_utf8(raw_bytes) catch {
+                std.Malformed { .. } => {
+                    // Treat non-UTF8 bytes as binary verbatim
+                    overlay_virtual_file(mut files, rendered_rel, VirtualFile {
+                        bytes: move raw_bytes,
+                        is_binary: true,
+                        executable,
+                        merge,
+                        origin_source: resolved.canonical_source.clone(),
+                    })?
+                    continue
+                }
+            }
+            let rendered = zpkg.template.render_str(text, vars, raw_rel)?
+            std.bytes.of_str(rendered)
+        }
+        overlay_virtual_file(mut files, rendered_rel, VirtualFile {
+            bytes: move out_bytes,
+            is_binary: skip_tpl,
+            executable,
+            merge,
+            origin_source: resolved.canonical_source.clone(),
+        })?
+    }
+}
+
+priv fn parent_source_spec(resolved: zpkg.source.ResolvedSource) -> zpkg.source_parse.SourceSpec {
+    if resolved.is_local {
+        return zpkg.source_parse.SourceSpec.Local { path: resolved.stack_dir.clone() }
+    }
+    let url = if !resolved.subdir.is_empty() && resolved.canonical_source.ends_with("//${resolved.subdir}") {
+        let cut = resolved.canonical_source.len() - resolved.subdir.len() - 2
+        let raw = std.bytes.of_str(resolved.canonical_source)
+        let out = std.bytes.Bytes.with_capacity(cut)
+        out.push_bytes(raw.view_of()[0..cut])
+        out.to_str() catch { std.Malformed { .. } => resolved.canonical_source.clone() }
+    } else {
+        resolved.canonical_source.clone()
+    }
+    zpkg.source_parse.SourceSpec.Git {
+        url,
+        subdir: resolved.subdir.clone(),
+        ref_name: resolved.ref_name.clone(),
+    }
+}
+
+priv fn resolve_layer_node(
+    resolved: zpkg.source.ResolvedSource,
+    is_root: bool,
+    scope_alias: str,
+    passed_vars: std.OrderedMap<str, str>,
+    cli_vars: std.OrderedMap<str, str>,
+    pinned_revs: std.OrderedMap<str, str>,
+    prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
+    cfg: zpkg.config.GlobalConfig,
+    offline: bool,
+    mut active_stack: Vec<(str, str)>,
+    mut visited: Set<str>,
+    mut out_layers: Vec<zpkg.manifest.AppliedLayer>,
+    mut out_files: std.OrderedMap<str, VirtualFile>,
+    mut out_installs: Vec<PlannedInstall>,
+    mut out_hooks: Vec<PlannedHook>,
+) -> (zpkg.manifest.StackManifest, std.OrderedMap<str, str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+    let manifest = load_stack_manifest(resolved.stack_dir)?
+    let node_key = "${resolved.canonical_source}::${resolved.subdir}"
+    let node_label = if scope_alias.is_empty() { manifest.name.clone() } else { scope_alias.clone() }
+
+    // Check cycle against active recursion stack
+    for i in 0..active_stack.len() {
+        if active_stack[i].0 == node_key {
+            let names: Vec<str> = []
+            for j in i..active_stack.len() {
+                names.push(active_stack[j].1.clone())
+            }
+            names.push(node_label.clone())
+            fail zpkg.error.ZpkgError.LayerCycle { trace: std.text.join(names, " -> ") }
+        }
+    }
+
+    // Diamond deduplication: skip if already fully applied earlier
+    if !is_root && visited.contains(node_key) {
+        return (manifest, passed_vars.clone())
+    }
+
+    active_stack.push((node_key.clone(), node_label.clone()))
+    let vars = resolve_vars_for_stack(manifest, scope_alias, passed_vars, cli_vars, prompt_fn)?
+
+    // Resolve and apply declared child layers first (post-order DFS)
+    let home_env = std.sys.Env.var("HOME")
+    let p_spec = parent_source_spec(resolved)
+    for lref in manifest.layers {
+        if !lref.when_expr.is_empty() {
+            let ok = zpkg.template.eval_condition(lref.when_expr, vars, "${manifest.name}/stack.toml", 1)?
+            if !ok {
+                continue
+            }
+        }
+        let child_raw = lref.source.trim()
+        let is_rel = child_raw.starts_with("./") || child_raw.starts_with("../") || child_raw == "." || child_raw == ".."
+        let child_spec = zpkg.source_parse.resolve_child_source(p_spec, resolved.stack_dir, child_raw, home_env)?
+
+        // Optional pinned revision override (used when reconstructing Base tree in drift)
+        let pin_id = if !lref.alias.is_empty() { lref.alias.clone() } else { child_raw.clone() }
+        let effective_spec = match child_spec {
+            .Git { url, subdir, ref_name } => {
+                if pinned_revs.get_cloned(pin_id) is .Some(prev) {
+                    if !prev.is_empty() {
+                        zpkg.source_parse.SourceSpec.Git { url, subdir, ref_name: prev }
+                    } else {
+                        zpkg.source_parse.SourceSpec.Git { url, subdir, ref_name }
+                    }
+                } else {
+                    zpkg.source_parse.SourceSpec.Git { url, subdir, ref_name }
+                }
+            }
+            other => other,
+        }
+
+        // Resolve child source: relative path inside same git/local stack stays inside the same tree & trust
+        let child_resolved = if is_rel && !resolved.is_local {
+            let rel_dir = std.path.normalize(std.path.join(resolved.stack_dir, child_raw))
+            let has_m = std.sys.Fs.exists(std.path.join(rel_dir, "stack.toml")) catch { _ => false }
+            if !has_m {
+                fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml in relative layer '$child_raw' ('$rel_dir')" }
+            }
+            let (c_url, c_sub) = match effective_spec {
+                .Git { url, subdir, .. } => (url, subdir),
+                _ => (resolved.canonical_source.clone(), resolved.subdir.clone()),
+            }
+            let canon = if c_sub.is_empty() { c_url } else { "$c_url//$c_sub" }
+            zpkg.source.ResolvedSource {
+                stack_dir: rel_dir,
+                repo_dir: resolved.repo_dir.clone(),
+                canonical_source: canon,
+                tap_name: resolved.tap_name.clone(),
+                ref_name: resolved.ref_name.clone(),
+                rev: resolved.rev.clone(),
+                subdir: c_sub,
+                is_local: false,
+                trusted: resolved.trusted,
+            }
+        } else {
+            zpkg.source.resolve_source(effective_spec, cfg, offline)?
+        }
+
+        // Render forwarded [layers.vars] using parent's resolved vars
+        let child_passed = std.OrderedMap.new<str, str>()
+        lref.vars.for_each { k, v =>
+            let rendered_v = zpkg.template.render_str(v, vars, "${manifest.name}/stack.toml") catch { _ => v.clone() }
+            child_passed.insert(k.clone(), move rendered_v)
+        }
+
+        let child_manifest_peek = load_stack_manifest(child_resolved.stack_dir)?
+        let child_alias = if !lref.alias.is_empty() { lref.alias.clone() } else { child_manifest_peek.name.clone() }
+        // Check pinned_revs by resolved layer id too if not matched earlier
+        let final_child_resolved = if !is_rel && !child_resolved.is_local {
+            if pinned_revs.get_cloned(child_alias) is .Some(prev) {
+                if !prev.is_empty() && prev != child_resolved.rev {
+                    let c_spec2 = zpkg.source_parse.parse_source(child_raw, .Some(prev), .None, home_env)?
+                    zpkg.source.resolve_source(c_spec2, cfg, offline)?
+                } else {
+                    child_resolved
+                }
+            } else {
+                child_resolved
+            }
+        } else {
+            child_resolved
+        }
+
+        let _ = resolve_layer_node(
+            final_child_resolved,
+            false,
+            child_alias,
+            child_passed,
+            cli_vars,
+            pinned_revs,
+            prompt_fn,
+            cfg,
+            offline,
+            mut active_stack,
+            mut visited,
+            mut out_layers,
+            mut out_files,
+            mut out_installs,
+            mut out_hooks,
+        )?
+    }
+
+    // Pop active stack and mark visited
+    let _ = try active_stack.pop()
+    let _ = visited.insert(node_key)
+
+    // Render this stack's own template/ on top of its layers
+    render_stack_template_into(manifest, resolved, vars, mut out_files)?
+
+    // Record layer metadata (if not root)
+    if !is_root {
+        let layer_id = if !scope_alias.is_empty() { scope_alias.clone() } else { manifest.name.clone() }
+        out_layers.push(zpkg.manifest.AppliedLayer {
+            id: layer_id,
+            source: resolved.canonical_source.clone(),
+            ref_name: resolved.ref_name.clone(),
+            rev: resolved.rev.clone(),
+            stack_version: manifest.version.clone(),
+            answers: vars.clone(),
+        })
+    }
+
+    // Collect [[install]] and [[hooks]] whose `when` passes, tagged with THIS source's trust
+    for inst in manifest.install {
+        if !inst.when_expr.is_empty() {
+            let ok = zpkg.template.eval_condition(inst.when_expr, vars, "${manifest.name}/stack.toml", 1)?
+            if !ok {
+                continue
+            }
+        }
+        out_installs.push(PlannedInstall {
+            step: inst.clone(),
+            origin_source: resolved.canonical_source.clone(),
+            stack_name: manifest.name.clone(),
+            stack_version: manifest.version.clone(),
+            trusted: resolved.trusted,
+            env_vars: vars.clone(),
+        })
+    }
+    for hook in manifest.hooks {
+        if !hook.when_expr.is_empty() {
+            let ok = zpkg.template.eval_condition(hook.when_expr, vars, "${manifest.name}/stack.toml", 1)?
+            if !ok {
+                continue
+            }
+        }
+        out_hooks.push(PlannedHook {
+            hook: hook.clone(),
+            origin_source: resolved.canonical_source.clone(),
+            stack_name: manifest.name.clone(),
+            stack_version: manifest.version.clone(),
+            trusted: resolved.trusted,
+            env_vars: vars.clone(),
+        })
+    }
+
+    (manifest, vars)
+}
+
+pub fn compose_stack_pinned(
+    resolved: zpkg.source.ResolvedSource,
+    cli_vars: std.OrderedMap<str, str>,
+    pinned_revs: std.OrderedMap<str, str>,
+    prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
+    cfg: zpkg.config.GlobalConfig,
+    offline: bool,
+) -> ComposedStack needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+    let active: Vec<(str, str)> = []
+    let visited = Set.new<str>()
+    let out_layers: Vec<zpkg.manifest.AppliedLayer> = []
+    let out_files = std.OrderedMap.new<str, VirtualFile>()
+    let out_installs: Vec<PlannedInstall> = []
+    let out_hooks: Vec<PlannedHook> = []
+
+    let (root_manifest, root_answers) = resolve_layer_node(
+        resolved.clone(),
+        true,
+        "",
+        std.OrderedMap.new<str, str>(),
+        cli_vars,
+        pinned_revs,
+        prompt_fn,
+        cfg,
+        offline,
+        mut active,
+        mut visited,
+        mut out_layers,
+        mut out_files,
+        mut out_installs,
+        mut out_hooks,
+    )?
+
+    ComposedStack {
+        root_manifest,
+        root_resolved: resolved.clone(),
+        root_answers,
+        layers: out_layers,
+        files: out_files,
+        installs: out_installs,
+        hooks: out_hooks,
+    }
+}
+
+pub fn compose_stack(
+    resolved: zpkg.source.ResolvedSource,
+    cli_vars: std.OrderedMap<str, str>,
+    prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
+    cfg: zpkg.config.GlobalConfig,
+    offline: bool,
+) -> ComposedStack needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+    compose_stack_pinned(resolved, cli_vars, std.OrderedMap.new<str, str>(), prompt_fn, cfg, offline)?
+}
