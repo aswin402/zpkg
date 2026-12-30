@@ -1,0 +1,93 @@
+namespace zpkg.tui_picker
+
+priv fn mk_hit(tap: str, name: str, kind: zpkg.manifest.StackKind, desc: str, cats: Vec<str>) -> zpkg.tap.TapStackHit {
+    zpkg.tap.TapStackHit {
+        tap_name: tap.clone(),
+        entry: zpkg.manifest.CatalogEntry {
+            name: name.clone(),
+            kind,
+            description: desc.clone(),
+            categories: cats.clone(),
+            source: "./stacks/$name",
+        },
+        score: 0i64,
+    }
+}
+
+priv fn key_press(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+test "tui picker renders stacks, filters live with fuzzy matching, navigates, and confirms selection" {
+    let items: Vec<zpkg.tap.TapStackHit> = [
+        mk_hit("official", "blood-cli", zpkg.manifest.StackKind.Project, "Native Blood CLI starter", ["blood", "cli"]),
+        mk_hit("official", "nextjs-app", zpkg.manifest.StackKind.Project, "Next.js App Router stack", ["web", "ts"]),
+        mk_hit("community", "docker-layer", zpkg.manifest.StackKind.Layer, "Multi-stage Docker brick", ["ops"]),
+    ]
+    let st = PickerState.new(items)
+    let app = tui.TestApp.new<PickerMsg>(90u16, 16u16)
+    let _ = app.draw { mut v => draw_picker(st, mut v) }
+
+    assert app.contains("zpkg")
+    assert app.contains("official/blood-cli")
+    assert app.contains("official/nextjs-app")
+    assert app.contains("community/docker-layer")
+    assert app.contains("3/3")
+
+    // Type "dock" to fuzzy-filter down to docker-layer
+    assert st.handle_event(key_press(100u32, 0u8)) == tui.Action.Redraw // 'd'
+    assert st.handle_event(key_press(111u32, 0u8)) == tui.Action.Redraw // 'o'
+    assert st.handle_event(key_press(99u32, 0u8)) == tui.Action.Redraw  // 'c'
+    assert st.filtered[0].entry.name == "docker-layer"
+    assert st.handle_event(key_press(107u32, 0u8)) == tui.Action.Redraw // 'k'
+    let _ = app.draw { mut v => draw_picker(st, mut v) }
+    assert st.filtered.len() == 1
+    assert app.contains("community/docker-layer")
+    assert app.contains("1/3")
+
+    // Backspace 4 times to restore all 3 items, then press Down once -> select official/nextjs-app
+    let _ = st.handle_event(key_press(terminal.KEY_BACKSPACE, 0u8))
+    let _ = st.handle_event(key_press(terminal.KEY_BACKSPACE, 0u8))
+    let _ = st.handle_event(key_press(terminal.KEY_BACKSPACE, 0u8))
+    let _ = st.handle_event(key_press(terminal.KEY_BACKSPACE, 0u8))
+    assert st.filtered.len() == 3
+
+    assert st.handle_event(key_press(terminal.KEY_DOWN, 0u8)) == tui.Action.Redraw
+    assert st.handle_event(key_press(terminal.KEY_ENTER, 0u8)) == tui.Action.Quit
+    assert st.selected_source() == .Some("official/nextjs-app")
+}
+
+test "tui picker cancels cleanly on Escape and Ctrl-C and handles empty stack list" {
+    let items: Vec<zpkg.tap.TapStackHit> = [
+        mk_hit("official", "blood-cli", zpkg.manifest.StackKind.Project, "CLI", []),
+    ]
+    let st1 = PickerState.new(items.clone())
+    assert st1.handle_event(key_press(terminal.KEY_ESCAPE, 0u8)) == tui.Action.Quit
+    assert st1.selected_source().is_none()
+
+    let st2 = PickerState.new(items)
+    assert st2.handle_event(key_press(99u32, terminal.MOD_CTRL)) == tui.Action.Quit
+    assert st2.selected_source().is_none()
+
+    let empty = PickerState.new([])
+    let app = tui.TestApp.new<PickerMsg>(80u16, 12u16)
+    let _ = app.draw { mut v => draw_picker(empty, mut v) }
+    assert app.contains("No matching stacks")
+    assert empty.handle_event(key_press(terminal.KEY_ENTER, 0u8)) == tui.Action.None
+    assert empty.selected_source().is_none()
+}
+
+test "tui picker sanitizes terminal escape hazards in untrusted stack descriptions" {
+    let evil_desc = "Normal \u{001b}]52;c;cHdu\u{0007} desc"
+    let items: Vec<zpkg.tap.TapStackHit> = [
+        mk_hit("untrusted", "demo", zpkg.manifest.StackKind.Project, evil_desc, []),
+    ]
+    let st = PickerState.new(items)
+    let app = tui.TestApp.new<PickerMsg>(90u16, 14u16)
+    let _ = app.draw { mut v => draw_picker(st, mut v) }
+
+    // Untrusted OSC 52 clipboard escape must NOT pass raw into rendered terminal frame
+    let frame = app.ansi_str()
+    assert !frame.contains("]52;c;")
+    assert app.contains("untrusted/demo")
+}
