@@ -1,0 +1,677 @@
+namespace zpkg.mcp_server
+
+@derive(std.Eq, std.Show)
+pub struct ServeOptions {
+    pub read_only: bool = false,
+    pub trust: bool = false,
+    pub offline: bool = false,
+    pub home_opt: Option<str> = .None,
+}
+
+priv fn parse_schema(raw: str) -> mcp.Schema fails { zpkg.error.ZpkgError } {
+    mcp.Schema.parse(raw) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: "mcp_schema", msg: "$e" }
+    }
+}
+
+priv fn make_tool(
+    name: str,
+    title: str,
+    description: str,
+    schema_json: str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) -> mcp.Tool fails { zpkg.error.ZpkgError } {
+    let schema = parse_schema(schema_json)?
+    let t = mcp.Tool.new(name.clone(), description.clone(), move schema)
+    let t2 = mcp.Tool.with_title(move t, title.clone())
+    mcp.Tool.with_annotations(
+        move t2,
+        mcp.Tool.Annotations {
+            title: .Some(title.clone()),
+            read_only_hint: .Some(read_only),
+            destructive_hint: .Some(destructive),
+            idempotent_hint: .Some(idempotent),
+            open_world_hint: .Some(true),
+        },
+    )
+}
+
+pub fn build_catalog() -> mcp.Catalog fails { zpkg.error.ZpkgError } {
+    let tools: Vec<mcp.Tool> = [
+        make_tool(
+            "zpkg_doctor",
+            "Inspect zpkg Environment & Project Health",
+            "Run diagnostic checks on git, sh, blood, zpkg home/config, registered taps, local cache, and optional project zpkg.json.",
+            r#"{"type":"object","properties":{"dir":{"type":"string","description":"Optional project directory to check for zpkg.json (default: .)"}}}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "zpkg_list_stacks",
+            "List & Search Tap Stacks",
+            "List or fuzzy-search project stacks and composable layers across registered zpkg taps.",
+            r#"{"type":"object","properties":{"tap":{"type":"string","description":"Filter by tap name"},"kind":{"type":"string","enum":["project","layer"],"description":"Filter by stack kind"},"category":{"type":"string","description":"Filter by category"},"query":{"type":"string","description":"Fuzzy search query"}}}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "zpkg_show_stack",
+            "Inspect Stack Metadata & Trust",
+            "Resolve and inspect a stack or layer source: metadata, composed layers, variables, files, installers, hooks, and per-source trust status.",
+            r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Stack source (tap alias, local dir, Git shorthand, or Git URL)"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional repository subdir override"}}}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "zpkg_diff",
+            "Compute 3-Way Template Drift",
+            "Compute 3-way drift between local project files and upstream stack templates without modifying disk.",
+            r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory containing zpkg.json (default: .)"},"id":{"type":"string","description":"Optional applied stack/layer id (default: all)"},"ref":{"type":"string","description":"Optional upstream Git ref override"},"prerelease":{"type":"boolean","description":"Include prerelease SemVer tags"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional template variable overrides"}}}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "zpkg_cache_list",
+            "List Local Cache Entries",
+            "List cached Git repositories and BLAKE3 base snapshots stored under ZPKG_HOME.",
+            r#"{"type":"object","properties":{}}"#,
+            true,
+            false,
+            true,
+        )?,
+        make_tool(
+            "zpkg_new",
+            "Scaffold New Project",
+            "Scaffold a new project from a stack source (supports dry_run preview; remote hooks stay skipped unless server started with --trust).",
+            r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Stack source"},"target_dir":{"type":"string","description":"Target directory to create"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variables"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional subdir override"},"manager":{"type":"string","description":"Optional package manager binary override"},"id":{"type":"string","description":"Custom applied entry id"},"force":{"type":"boolean","description":"Allow scaffolding into non-empty target_dir"},"dry_run":{"type":"boolean","description":"Preview files and commands without writing"},"no_hooks":{"type":"boolean","description":"Skip lifecycle hooks"},"no_install":{"type":"boolean","description":"Skip install commands"}}}"#,
+            false,
+            false,
+            false,
+        )?,
+        make_tool(
+            "zpkg_apply",
+            "Apply Composable Layer/Brick",
+            "Apply a composable layer or brick onto an existing project using replace/append/json_merge/skip_if_exists overlays.",
+            r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Layer or brick source"},"dir":{"type":"string","description":"Target project directory (default: .)"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variables"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional subdir override"},"manager":{"type":"string","description":"Optional package manager binary override"},"id":{"type":"string","description":"Custom applied entry id"},"force":{"type":"boolean","description":"Overwrite conflicting files"},"dry_run":{"type":"boolean","description":"Preview overlays without writing"},"no_hooks":{"type":"boolean","description":"Skip lifecycle hooks"},"no_install":{"type":"boolean","description":"Skip install commands"}}}"#,
+            false,
+            false,
+            false,
+        )?,
+        make_tool(
+            "zpkg_update",
+            "3-Way Merge Upstream Update",
+            "Perform a non-destructive Copier-style 3-way merge update against upstream stack templates.",
+            r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory (default: .)"},"id":{"type":"string","description":"Optional applied entry id (default: all)"},"ref":{"type":"string","description":"Optional upstream Git ref override"},"prerelease":{"type":"boolean","description":"Include prerelease SemVer tags"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variable overrides"},"conflict":{"type":"string","enum":["inline","rej","keep-local","take-upstream"],"description":"Conflict resolution strategy (default: inline)"},"force":{"type":"boolean","description":"Run post_update hooks even when conflicts remain"},"dry_run":{"type":"boolean","description":"Preview merge without writing"},"no_hooks":{"type":"boolean","description":"Skip post_update hooks"}}}"#,
+            false,
+            true,
+            false,
+        )?,
+    ]
+
+    let resources: Vec<mcp.Resource> = [
+        mcp.Resource {
+            uri: "zpkg://config",
+            name: "config",
+            title: .Some("zpkg Global Configuration"),
+            description: .Some("Active zpkg home directory, default_trust setting, and registered taps."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "zpkg://taps",
+            name: "taps",
+            title: .Some("Registered Tap Stack Catalog"),
+            description: .Some("Indexed stacks and composable layers across all registered zpkg taps."),
+            mime_type: .Some("application/json"),
+        },
+    ]
+
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools,
+        resources: mcp.Resource.Source.Static { items: resources },
+    }) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: "mcp_catalog", msg: "$e" }
+    }
+}
+
+priv fn arg_opt_str(obj: std.json.Value, key: str) -> Option<str> fails { zpkg.error.ZpkgError } {
+    if obj.get_view(key) is .Some(v) {
+        if v.is_null() {
+            return .None
+        }
+        if v.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "argument '$key' must be a string" }
+    }
+    .None
+}
+
+priv fn arg_req_str(obj: std.json.Value, key: str) -> str fails { zpkg.error.ZpkgError } {
+    if arg_opt_str(obj, key)? is .Some(s) {
+        if !s.trim().is_empty() {
+            return s
+        }
+    }
+    fail zpkg.error.ZpkgError.InvalidSource { msg: "missing required non-empty string argument '$key'" }
+}
+
+priv fn arg_bool(obj: std.json.Value, key: str, default_val: bool) -> bool fails { zpkg.error.ZpkgError } {
+    if obj.get_view(key) is .Some(v) {
+        if v.is_null() {
+            return default_val
+        }
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "argument '$key' must be a boolean" }
+    }
+    default_val
+}
+
+priv fn arg_vars(obj: std.json.Value) -> std.OrderedMap<str, str> fails { zpkg.error.ZpkgError } {
+    let out = std.OrderedMap.new<str, str>()
+    if obj.get_view("vars") is .Some(v) {
+        if v.is_null() {
+            return out
+        }
+        match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    let vv = values[i]
+                    let val_s = if vv.as_str() is .Some(s) {
+                        s.clone()
+                    } else if vv.as_bool() is .Some(b) {
+                        if b { "true" } else { "false" }
+                    } else if vv.as_i64() is .Some(n) {
+                        "$n"
+                    } else if vv.as_u64() is .Some(u) {
+                        "$u"
+                    } else if vv.as_f64() is .Some(f) {
+                        "$f"
+                    } else {
+                        fail zpkg.error.ZpkgError.InvalidSource { msg: "vars.$k must be a string/scalar" }
+                    }
+                    out.insert(move k, move val_s)
+                }
+            }
+            _ => fail zpkg.error.ZpkgError.InvalidSource { msg: "argument 'vars' must be a JSON object" },
+        }
+    }
+    out
+}
+
+priv fn json_tool_result(compact_json: str) -> mcp.Tool.Result {
+    let pretty = std.json.format_pretty(compact_json) catch { std.json.Bad { .. } => compact_json.clone() }
+    let structured: Option<mcp.JsonObject> = match try mcp.JsonObject.parse(compact_json) {
+        .Ok(o) => .Some(o),
+        .Err(_) => .None,
+    }
+    mcp.Tool.Result {
+        content: [.Text(pretty)],
+        structured,
+        status: .Ok,
+    }
+}
+
+priv fn encode_scaffold_report_compact(rep: zpkg.scaffold.ScaffoldReport) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_str("target_dir", rep.target_dir)
+        w.field_str("stack_id", rep.stack_id)
+        w.field_str("stack_version", rep.stack_version)
+        w.field_bool("dry_run", rep.dry_run)
+        w.field_array("files") { mut w =>
+            for f in rep.files {
+                w.object { mut w =>
+                    w.field_str("path", f.path)
+                    w.field_str("action", f.action)
+                }
+            }
+        }
+        w.field_array("commands") { mut w =>
+            for c in rep.commands {
+                w.object { mut w =>
+                    w.field_str("kind", c.kind)
+                    w.field_str("name", c.name)
+                    w.field_str("command", c.command)
+                    w.field_str("origin", c.origin)
+                    w.field_str("status", c.status)
+                }
+            }
+        }
+        w.field_array("warnings") { mut w =>
+            for warn in rep.warnings {
+                w.str(warn)
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn write_entry_drift(mut w: std.json.Writer, ed: zpkg.drift.EntryDrift) {
+    w.object { mut w =>
+        w.field_str("id", ed.id)
+        w.field_str("old_ref", ed.old_ref)
+        w.field_str("new_ref", ed.new_ref)
+        w.field_str("old_rev", ed.old_rev)
+        w.field_str("new_rev", ed.new_rev)
+        w.field_bool("two_way_fallback", ed.two_way_fallback)
+        w.field_array("files") { mut w =>
+            for f in ed.files {
+                w.object { mut w =>
+                    w.field_str("path", f.path)
+                    w.field_str("status", zpkg.drift.file_status_str(f.status))
+                    w.field_str("unified_diff", f.unified_diff)
+                    w.field_str("rej_path", f.rej_path)
+                }
+            }
+        }
+        w.field_array("warnings") { mut w =>
+            for warn in ed.warnings {
+                w.str(warn)
+            }
+        }
+    }
+}
+
+priv fn load_cfg(opts: ServeOptions) -> zpkg.config.GlobalConfig needs { std.sys.Env, std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let home = zpkg.config.resolve_home(opts.home_opt)?
+    zpkg.config.load_or_init(home)?
+}
+
+priv fn dispatch_tool_inner(
+    name: str,
+    args: std.json.Value,
+    opts: ServeOptions,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    if name == "zpkg_doctor" {
+        let dir = arg_opt_str(args, "dir")? ?? "."
+        let rep = zpkg.doctor.run_doctor(opts.home_opt, dir)
+        return zpkg.doctor.encode_doctor_report_json(rep)
+    }
+
+    let cfg = load_cfg(opts)?
+
+    if name == "zpkg_list_stacks" {
+        let kind_f: Option<zpkg.manifest.StackKind> = if arg_opt_str(args, "kind")? is .Some(ks) {
+            .Some(zpkg.manifest.parse_stack_kind(ks, "mcp")?)
+        } else {
+            .None
+        }
+        let hits = zpkg.tap.list_stacks(
+            cfg,
+            arg_opt_str(args, "tap")?,
+            kind_f,
+            arg_opt_str(args, "category")?,
+            arg_opt_str(args, "query")?,
+        )?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_array("stacks") { mut w =>
+                for h in hits {
+                    w.object { mut w =>
+                        w.field_str("tap", h.tap_name)
+                        w.field_str("name", h.entry.name)
+                        w.field_str("kind", zpkg.manifest.stack_kind_str(h.entry.kind))
+                        w.field_str("description", h.entry.description)
+                        w.field_str("source", h.entry.source)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+
+    if name == "zpkg_show_stack" {
+        let src = arg_req_str(args, "source")?
+        let rep = zpkg.scaffold.run_show(
+            src,
+            arg_opt_str(args, "ref")?,
+            arg_opt_str(args, "subdir")?,
+            opts.offline,
+            cfg,
+        )?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("name", rep.manifest.name)
+            w.field_str("version", rep.manifest.version)
+            w.field_str("kind", zpkg.manifest.stack_kind_str(rep.manifest.kind))
+            w.field_str("description", rep.manifest.description)
+            w.field_str("source", rep.resolved.canonical_source)
+            w.field_bool("trusted", rep.resolved.trusted)
+            w.field_array("layers") { mut w =>
+                for l in rep.layers { w.str(l.id) }
+            }
+            w.field_array("files") { mut w =>
+                for fp in rep.file_paths { w.str(fp) }
+            }
+            w.field_array("installs") { mut w =>
+                for pi in rep.installs {
+                    w.object { mut w =>
+                        w.field_str("name", pi.step.name)
+                        w.field_str("command", pi.step.command)
+                        w.field_str("when_file", pi.step.when_file)
+                        w.field_bool("trusted", pi.trusted)
+                    }
+                }
+            }
+            w.field_array("hooks") { mut w =>
+                for ph in rep.hooks {
+                    w.object { mut w =>
+                        w.field_str("phase", zpkg.manifest.hook_phase_str(ph.hook.phase))
+                        w.field_str("name", ph.hook.name)
+                        w.field_str("command", ph.hook.command)
+                        w.field_bool("trusted", ph.trusted)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+
+    if name == "zpkg_diff" {
+        let dir = arg_opt_str(args, "dir")? ?? "."
+        let uopts = zpkg.drift.UpdateOptions {
+            ref_override: arg_opt_str(args, "ref")?,
+            prerelease: arg_bool(args, "prerelease", false)?,
+            vars: arg_vars(args)?,
+            offline: opts.offline,
+            json_mode: true,
+        }
+        let entries = zpkg.drift.run_diff(dir, arg_opt_str(args, "id")?, uopts, cfg)?
+        let has_drift = false
+        for ed in entries {
+            for f in ed.files {
+                if f.status != zpkg.drift.FileStatus.Unchanged {
+                    has_drift = true
+                }
+            }
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_bool("has_drift", has_drift)
+            w.field_array("entries") { mut w =>
+                for ed in entries {
+                    write_entry_drift(mut w, ed)
+                }
+            }
+        }
+        return w.finish()
+    }
+
+    if name == "zpkg_cache_list" {
+        let items = zpkg.source.list_cache(cfg)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_array("entries") { mut w =>
+                for it in items {
+                    w.object { mut w =>
+                        w.field_str("kind", it.kind)
+                        w.field_str("name", it.name)
+                        w.field_str("path", it.path)
+                        w.field_u64("bytes", it.bytes)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+
+    if name == "zpkg_new" {
+        let dry_run = arg_bool(args, "dry_run", false)?
+        if opts.read_only && !dry_run {
+            fail zpkg.error.ZpkgError.InvalidSource {
+                msg: "server is running in --read-only mode; pass dry_run: true to preview or restart zpkg serve without --read-only",
+            }
+        }
+        let src = arg_req_str(args, "source")?
+        let sopts = zpkg.scaffold.ScaffoldOptions {
+            ref_override: arg_opt_str(args, "ref")?,
+            subdir_override: arg_opt_str(args, "subdir")?,
+            vars: arg_vars(args)?,
+            manager: arg_opt_str(args, "manager")?,
+            custom_id: arg_opt_str(args, "id")?,
+            force: arg_bool(args, "force", false)?,
+            // Trust is strictly controlled by server operator (--trust), NEVER by MCP tool args
+            trust: opts.trust,
+            no_hooks: arg_bool(args, "no_hooks", false)?,
+            no_install: arg_bool(args, "no_install", false)?,
+            dry_run,
+            yes: true,
+            offline: opts.offline,
+            json_mode: true,
+        }
+        let target_dir = arg_opt_str(args, "target_dir")?
+        provide { std.sys.Stdio.Null } {
+            let rep = zpkg.scaffold.run_new(.Some(src), target_dir, sopts, cfg)?
+            return encode_scaffold_report_compact(rep)
+        }
+    }
+
+    if name == "zpkg_apply" {
+        let dry_run = arg_bool(args, "dry_run", false)?
+        if opts.read_only && !dry_run {
+            fail zpkg.error.ZpkgError.InvalidSource {
+                msg: "server is running in --read-only mode; pass dry_run: true to preview or restart zpkg serve without --read-only",
+            }
+        }
+        let src = arg_req_str(args, "source")?
+        let proj_dir = arg_opt_str(args, "dir")? ?? "."
+        let sopts = zpkg.scaffold.ScaffoldOptions {
+            ref_override: arg_opt_str(args, "ref")?,
+            subdir_override: arg_opt_str(args, "subdir")?,
+            vars: arg_vars(args)?,
+            manager: arg_opt_str(args, "manager")?,
+            custom_id: arg_opt_str(args, "id")?,
+            force: arg_bool(args, "force", false)?,
+            trust: opts.trust,
+            no_hooks: arg_bool(args, "no_hooks", false)?,
+            no_install: arg_bool(args, "no_install", false)?,
+            dry_run,
+            yes: true,
+            offline: opts.offline,
+            json_mode: true,
+        }
+        provide { std.sys.Stdio.Null } {
+            let rep = zpkg.scaffold.run_apply(src, proj_dir, sopts, cfg)?
+            return encode_scaffold_report_compact(rep)
+        }
+    }
+
+    if name == "zpkg_update" {
+        let dry_run = arg_bool(args, "dry_run", false)?
+        if opts.read_only && !dry_run {
+            fail zpkg.error.ZpkgError.InvalidSource {
+                msg: "server is running in --read-only mode; pass dry_run: true to preview or restart zpkg serve without --read-only",
+            }
+        }
+        let dir = arg_opt_str(args, "dir")? ?? "."
+        let conflict_s = arg_opt_str(args, "conflict")? ?? "inline"
+        let conflict = zpkg.drift.parse_conflict_mode(conflict_s)?
+        let uopts = zpkg.drift.UpdateOptions {
+            ref_override: arg_opt_str(args, "ref")?,
+            prerelease: arg_bool(args, "prerelease", false)?,
+            vars: arg_vars(args)?,
+            conflict,
+            force: arg_bool(args, "force", false)?,
+            dry_run,
+            trust: opts.trust,
+            no_hooks: arg_bool(args, "no_hooks", false)?,
+            yes: true,
+            offline: opts.offline,
+            json_mode: true,
+        }
+        provide { std.sys.Stdio.Null } {
+            let rep = zpkg.drift.run_update(dir, arg_opt_str(args, "id")?, uopts, cfg)?
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", !rep.has_conflicts)
+                w.field_bool("has_conflicts", rep.has_conflicts)
+                w.field_bool("dry_run", rep.dry_run)
+                w.field_array("entries") { mut w =>
+                    for ed in rep.entries {
+                        write_entry_drift(mut w, ed)
+                    }
+                }
+                w.field_array("commands") { mut w =>
+                    for c in rep.commands {
+                        w.object { mut w =>
+                            w.field_str("kind", c.kind)
+                            w.field_str("name", c.name)
+                            w.field_str("command", c.command)
+                            w.field_str("origin", c.origin)
+                            w.field_str("status", c.status)
+                        }
+                    }
+                }
+            }
+            return w.finish()
+        }
+    }
+
+    fail zpkg.error.ZpkgError.InvalidSource { msg: "unknown tool '$name'" }
+}
+
+priv fn handle_tool_call(
+    call: mcp.Tool.Call,
+    opts: ServeOptions,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args = std.json.Value.parse(call.arguments_raw) catch {
+        e => return mcp.Tool.Result.error("invalid JSON arguments: $e")
+    }
+    match try dispatch_tool_inner(call.name, args, opts) {
+        .Ok(json_str) => json_tool_result(json_str),
+        .Err(e) => mcp.Tool.Result.error("[${e.code()}] ${e.message()}"),
+    }
+}
+
+priv fn read_resource_text(
+    uri: str,
+    opts: ServeOptions,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { zpkg.error.ZpkgError } {
+    let cfg = load_cfg(opts)?
+    if uri == "zpkg://config" {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("home_dir", cfg.home_dir)
+            w.field_bool("default_trust", cfg.default_trust)
+            w.field_bool("read_only_server", opts.read_only)
+            w.field_bool("offline", opts.offline)
+            w.field_array("taps") { mut w =>
+                for t in cfg.taps {
+                    w.object { mut w =>
+                        w.field_str("name", t.name)
+                        w.field_str("source", t.source)
+                        w.field_bool("trusted", t.trusted)
+                    }
+                }
+            }
+        }
+        return .Some(w.finish())
+    }
+    if uri == "zpkg://taps" {
+        let hits = zpkg.tap.list_stacks(cfg, .None, .None, .None, .None)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("stacks") { mut w =>
+                for h in hits {
+                    w.object { mut w =>
+                        w.field_str("tap", h.tap_name)
+                        w.field_str("name", h.entry.name)
+                        w.field_str("kind", zpkg.manifest.stack_kind_str(h.entry.kind))
+                        w.field_str("description", h.entry.description)
+                        w.field_str("source", h.entry.source)
+                    }
+                }
+            }
+        }
+        return .Some(w.finish())
+    }
+    .None
+}
+
+pub fn serve_stdio(
+    opts: ServeOptions,
+    server_version: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let catalog = build_catalog() catch {
+        e => {
+            std.sys.Stdio.eprintln("zpkg serve failed to build MCP catalog: ${e.message()}")
+            return 1u8
+        }
+    }
+    let cfg = mcp.Session.Config {
+        server: mcp.Implementation { name: "zpkg", version: server_version.clone() },
+        instructions: .Some("Use zpkg tools to inspect registered stack taps, preview or scaffold composable projects, check 3-way template drift, and run environment diagnostics."),
+    }
+    let session = mcp.Session.new(move cfg, move catalog) catch {
+        e => {
+            std.sys.Stdio.eprintln("zpkg serve failed to initialize MCP session: $e")
+            return 1u8
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    while true {
+        let next_res = try runner.next(mut session)
+        let ev_opt = match next_res {
+            .Ok(opt) => opt,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("zpkg serve transport error: $e")
+                return 1u8
+            }
+        }
+        let .Some(ev) = ev_opt else { break }
+        match ev {
+            .CallTool { call } => {
+                let id = call.id
+                let result = handle_tool_call(call, opts)
+                let _ = session.reply_tool(id, move result)
+            }
+            .ReadResource { request } => {
+                let id = request.id
+                let uri = request.uri.clone()
+                match try read_resource_text(uri, opts) {
+                    .Ok(.Some(txt)) => {
+                        let _ = session.reply_resource_contents(
+                            id,
+                            [mcp.Resource.Contents.Text { uri, mime_type: .Some("application/json"), text: move txt }],
+                        )
+                    }
+                    .Ok(.None) => {
+                        let _ = session.reply_error(id, mcp.resource_not_found(uri))
+                    }
+                    .Err(e) => {
+                        let _ = session.reply_error(id, jsonrpc.RpcError { code: -32603i32, message: e.message() })
+                    }
+                }
+            }
+            .ListResources { request } => {
+                let _ = session.reply_resources(request.id, mcp.Page<mcp.Resource> { items: [] })
+            }
+            .ListPrompts { request } => {
+                let _ = session.reply_prompts(request.id, mcp.Page<mcp.Prompt> { items: [] })
+            }
+            .GetPrompt { request } => {
+                let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32602i32, message: "prompts are not supported" })
+            }
+            .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => {}
+        }
+    }
+    let _ = match try runner.flush(mut session) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    0u8
+}

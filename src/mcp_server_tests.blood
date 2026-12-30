@@ -1,0 +1,208 @@
+namespace zpkg.mcp_server
+
+priv fn wmcp(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(p) {
+        std.sys.Fs.make_dir_all(p)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn run_mcp_session(
+    opts: ServeOptions,
+    requests: Vec<str>,
+) -> (u8, Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.Malformed, std.json.Bad } {
+    let input = "${std.text.join(requests, "\n")}\n"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let code = serve_stdio(opts, "0.2.0")
+        let raw_out = std.sys.Stdio.Capture.stdout_text()?
+        let responses: Vec<std.json.Value> = []
+        for line in raw_out.lines() {
+            let t = line.trim()
+            if t.is_empty() {
+                continue
+            }
+            responses.push(std.json.Value.parse(t)?)
+        }
+        (code, responses)
+    }
+}
+
+priv fn init_reqs() -> Vec<str> {
+    [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    ]
+}
+
+test "mcp initialize, tools/list, and resources/list+read work cleanly over stdio" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_init_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let tap_dir = tmp.join("tap")?
+        wmcp(std.path.join(tap_dir, "catalog.toml"), """
+name = "demo"
+description = "Demo tap"
+[[stacks]]
+name = "starter"
+kind = "project"
+description = "Starter stack"
+source = "./stacks/starter"
+""")?
+        wmcp(std.path.join(tap_dir, "stacks/starter/stack.toml"), "name = \"starter\"\nversion = \"0.1.0\"\n")?
+        wmcp(std.path.join(tap_dir, "stacks/starter/template/hi.txt"), "hi\n")?
+
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        zpkg.tap.tap_add(mut cfg, "demo", tap_dir, true, false)?
+
+        let reqs = init_reqs()
+        reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"zpkg://config"}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"zpkg://taps"}}"#)
+
+        let (code, resps) = run_mcp_session(ServeOptions { home_opt: .Some(home) }, reqs)?
+        assert code == 0u8
+        assert resps.len() == 5
+
+        // id=1 initialize succeeded with serverInfo.name == "zpkg"
+        assert resps[0].encode().contains("\"zpkg\"")
+        // id=2 tools/list exposes all 8 tools
+        let tools_s = resps[1].encode()
+        assert tools_s.contains("zpkg_doctor")
+        assert tools_s.contains("zpkg_list_stacks")
+        assert tools_s.contains("zpkg_show_stack")
+        assert tools_s.contains("zpkg_diff")
+        assert tools_s.contains("zpkg_cache_list")
+        assert tools_s.contains("zpkg_new")
+        assert tools_s.contains("zpkg_apply")
+        assert tools_s.contains("zpkg_update")
+        // id=3 resources/list contains config and taps
+        let res_list = resps[2].encode()
+        assert res_list.contains("zpkg://config")
+        assert res_list.contains("zpkg://taps")
+        // id=4 and id=5 return valid resource contents
+        assert resps[3].encode().contains("demo")
+        assert resps[4].encode().contains("starter")
+    }
+}
+
+test "mcp read-only tools: doctor, list_stacks, show_stack, diff, cache_list" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_ro_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let tap_dir = tmp.join("tap")?
+        wmcp(std.path.join(tap_dir, "catalog.toml"), """
+name = "demo"
+[[stacks]]
+name = "web"
+kind = "project"
+description = "Web stack"
+categories = ["web"]
+source = "./stacks/web"
+""")?
+        wmcp(std.path.join(tap_dir, "stacks/web/stack.toml"), "name = \"web\"\nversion = \"0.1.0\"\n")?
+        wmcp(std.path.join(tap_dir, "stacks/web/template/index.txt"), "v1\n")?
+
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        zpkg.tap.tap_add(mut cfg, "demo", tap_dir.clone(), true, false)?
+
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some("demo/web"), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        wmcp(std.path.join(tap_dir, "stacks/web/template/index.txt"), "v2\n")?
+
+        let reqs = init_reqs()
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_doctor\",\"arguments\":{\"dir\":\"$proj\"}}}")
+        reqs.push(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"zpkg_list_stacks","arguments":{"query":"web"}}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"zpkg_show_stack","arguments":{"source":"demo/web"}}}"#)
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_diff\",\"arguments\":{\"dir\":\"$proj\"}}}")
+        reqs.push(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"zpkg_cache_list","arguments":{}}}"#)
+
+        let (code, resps) = run_mcp_session(ServeOptions { read_only: true, home_opt: .Some(home) }, reqs)?
+        assert code == 0u8
+        assert resps.len() == 6
+
+        assert !resps[1].encode().contains("\"isError\":true")
+        assert resps[1].encode().contains("home_config")
+        assert resps[2].encode().contains("demo")
+        assert resps[2].encode().contains("web")
+        assert resps[3].encode().contains("index.txt")
+        assert resps[4].encode().contains("\"has_drift\":true")
+        assert resps[5].encode().contains("snapshot")
+    }
+}
+
+test "mcp mutating tools respect read_only mode, allow dry_run, and never elevate trust from tool args" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_mut_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let repo = tmp.join("remote_stack")?
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = zpkg.source.git_run(["init", "-b", "main"], repo)?
+        let _ = zpkg.source.git_run(["config", "user.email", "t@zpkg"], repo)?
+        let _ = zpkg.source.git_run(["config", "user.name", "t"], repo)?
+        let marker = tmp.join("pwn_marker")?
+        wmcp(std.path.join(repo, "stack.toml"), """
+name = "remote"
+version = "0.1.0"
+[[hooks]]
+phase = "post_create"
+name = "untrusted"
+command = "touch $marker"
+""")?
+        wmcp(std.path.join(repo, "template/app.txt"), "hello\n")?
+        let _ = zpkg.source.git_run(["add", "-A"], repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "init"], repo)?
+
+        let out_ro = tmp.join("out_ro")?
+        let reqs_ro = init_reqs()
+        // Live call refused in read_only mode
+        reqs_ro.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"git+file://$repo\",\"target_dir\":\"$out_ro\"}}}")
+        // dry_run permitted even in read_only mode
+        reqs_ro.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"git+file://$repo\",\"target_dir\":\"$out_ro\",\"dry_run\":true}}}")
+
+        let (c1, r1) = run_mcp_session(ServeOptions { read_only: true, home_opt: .Some(home.clone()) }, reqs_ro)?
+        assert c1 == 0u8
+        assert r1[1].encode().contains("\"isError\":true")
+        assert !r1[2].encode().contains("\"isError\":true")
+        assert !std.sys.Fs.exists(out_ro)?
+
+        // Writable mode WITHOUT server --trust: even if caller sneaks "trust": true in args, remote hook MUST stay skipped!
+        let out_rw = tmp.join("out_rw")?
+        let reqs_rw = init_reqs()
+        reqs_rw.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"git+file://$repo\",\"target_dir\":\"$out_rw\",\"trust\":true}}}")
+
+        let (c2, r2) = run_mcp_session(ServeOptions { read_only: false, trust: false, home_opt: .Some(home) }, reqs_rw)?
+        assert c2 == 0u8
+        assert !r2[1].encode().contains("\"isError\":true")
+        assert std.sys.Fs.exists(std.path.join(out_rw, "app.txt"))?
+        assert !std.sys.Fs.exists(marker)?
+        assert r2[1].encode().contains("skipped_untrusted")
+    }
+}
+
+test "mcp handles invalid tool arguments and unknown resource URIs cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_err_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+
+        let reqs = init_reqs()
+        // Missing required "source" on zpkg_show_stack
+        reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zpkg_show_stack","arguments":{}}}"#)
+        // Unknown resource URI
+        reqs.push(r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"zpkg://nonexistent"}}"#)
+
+        let (code, resps) = run_mcp_session(ServeOptions { home_opt: .Some(home) }, reqs)?
+        assert code == 0u8
+        assert resps.len() == 3
+        assert resps[1].encode().contains("\"isError\":true")
+        assert resps[2].encode().contains("\"error\"")
+    }
+}
