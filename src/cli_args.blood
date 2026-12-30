@@ -1,6 +1,6 @@
 namespace zpkg.cli_args
 
-pub const ZPKG_VERSION: str = "0.0.1"
+pub const ZPKG_VERSION: str = "0.2.0"
 
 priv fn flag_attrs(long_name: str, short_name: str, help_txt: str) -> cli.Attrs {
     cli.Attrs {
@@ -40,6 +40,8 @@ priv struct CmdIds {
     cache_cmd: cli.CmdId,
     cache_list_cmd: cli.CmdId,
     cache_clean_cmd: cli.CmdId,
+    doctor_cmd: cli.CmdId,
+    serve_cmd: cli.CmdId,
 }
 
 priv fn build_spec() -> (cli.Spec, CmdIds) {
@@ -89,6 +91,7 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, list_cmd, "kind", cli.Kind.Maybe, opt_attrs("kind", "", "KIND", "Filter by kind (project|layer)"))
     let _ = cli.arg(mut s, list_cmd, "category", cli.Kind.Maybe, opt_attrs("category", "", "CAT", "Filter by category"))
     let _ = cli.arg(mut s, list_cmd, "query", cli.Kind.Maybe, opt_attrs("query", "q", "TEXT", "Fuzzy search filter"))
+    let _ = cli.arg(mut s, list_cmd, "interactive", cli.Kind.Flag, flag_attrs("interactive", "i", "Browse stacks interactively in TUI picker"))
 
     // 4. show
     let show_cmd = cli.sub(mut s, cli.ROOT_CMD, "show", "Inspect stack metadata, layers, vars, files, and hooks")
@@ -151,6 +154,15 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, cache_clean_cmd, "force", cli.Kind.Flag, flag_attrs("force", "", "Do not spare snapshots referenced by ./zpkg.json"))
     let _ = cli.arg(mut s, cache_clean_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory for active snapshot check (default: .)"))
 
+    // 10. doctor
+    let doctor_cmd = cli.sub(mut s, cli.ROOT_CMD, "doctor", "Diagnose environment, taps, cache, and project zpkg.json health")
+    let _ = cli.arg(mut s, doctor_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory to check for zpkg.json (default: .)"))
+
+    // 11. serve (MCP stdio server)
+    let serve_cmd = cli.sub(mut s, cli.ROOT_CMD, "serve", "Run native MCP (Model Context Protocol) server over stdio")
+    let _ = cli.arg(mut s, serve_cmd, "read_only", cli.Kind.Flag, flag_attrs("read-only", "", "Disallow mutating tool calls (dry_run still allowed)"))
+    let _ = cli.arg(mut s, serve_cmd, "trust", cli.Kind.Flag, flag_attrs("trust", "", "Allow remote hooks/installers inside mutating MCP tool calls"))
+
     let ids = CmdIds {
         new_cmd,
         apply_cmd,
@@ -167,6 +179,8 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
         cache_cmd,
         cache_list_cmd,
         cache_clean_cmd,
+        doctor_cmd,
+        serve_cmd,
     }
     (s, ids)
 }
@@ -307,8 +321,39 @@ priv fn dispatch_matched(
     json_mode: bool,
     offline: bool,
     home_opt: Option<str>,
+    picked_source_override: Option<str>,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
     let sub = cli.chosen(m, cli.ROOT_CMD)
+
+    // doctor works read-only even when config.toml is missing or corrupt
+    if sub == ids.doctor_cmd {
+        let dir = m_opt(m, ids.doctor_cmd, "dir") ?? "."
+        let rep = zpkg.doctor.run_doctor(home_opt, dir)
+        if json_mode {
+            write_stdout_line(zpkg.doctor.encode_doctor_report_json(rep))
+        } else {
+            write_stdout_line("zpkg doctor (${rep.ok_count} ok, ${rep.warn_count} warn, ${rep.fail_count} fail):")
+            for c in rep.checks {
+                let tag = zpkg.doctor.check_status_str(c.status)
+                write_stdout_line("  [$tag] ${c.name}: ${c.detail}")
+                if !c.fix_hint.is_empty() {
+                    write_stdout_line("        hint: ${c.fix_hint}")
+                }
+            }
+        }
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+
+    // serve launches the native MCP stdio server (stdout strictly reserved for JSON-RPC frames)
+    if sub == ids.serve_cmd {
+        let sopts = zpkg.mcp_server.ServeOptions {
+            read_only: m_flag(m, ids.serve_cmd, "read_only"),
+            trust: m_flag(m, ids.serve_cmd, "trust"),
+            offline,
+            home_opt: home_opt.clone(),
+        }
+        return zpkg.mcp_server.serve_stdio(sopts, ZPKG_VERSION)
+    }
 
     // init-stack does not require ~/.zpkg home initialization
     if sub == ids.init_stack_cmd {
@@ -353,8 +398,13 @@ priv fn dispatch_matched(
             offline,
             json_mode,
         }
+        let src_arg: Option<str> = if picked_source_override is .Some(ps) {
+            .Some(ps.clone())
+        } else {
+            m_opt(m, ids.new_cmd, "source")
+        }
         let rep = zpkg.scaffold.run_new(
-            m_opt(m, ids.new_cmd, "source"),
+            src_arg,
             m_opt(m, ids.new_cmd, "target_dir"),
             opts,
             cfg,
@@ -798,7 +848,7 @@ priv fn args_has_json(args: Vec<str>) -> bool {
     false
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let raw_json = args_has_json(args)
     let (spec, ids) = build_spec()
     let matched = cli.matches(move spec, args) catch {
@@ -819,7 +869,116 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let offline = m_flag(matched, cli.ROOT_CMD, "offline")
     let home_opt = m_opt(matched, cli.ROOT_CMD, "home")
 
-    dispatch_matched(matched, ids, json_mode, offline, home_opt) catch {
+    dispatch_matched(matched, ids, json_mode, offline, home_opt, .None) catch {
+        e => {
+            emit_error(json_mode, e.code(), e.message())
+            1u8
+        }
+    }
+}
+
+priv fn should_use_tui(yes: bool, json_mode: bool) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
+        return false
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    term != "dumb"
+}
+
+pub fn run_cli_interactive(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let raw_json = args_has_json(args)
+    let (spec, ids) = build_spec()
+    let matched = cli.matches(move spec, args) catch {
+        u => {
+            match u.kind {
+                .Help { .. } | .Version | .Completion { .. } => {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(u.message).view_of())
+                    return 0u8
+                }
+                .Error { .. } => {
+                    emit_error(raw_json, "usage_error", u.message)
+                    return 1u8
+                }
+            }
+        }
+    }
+    let json_mode = m_flag(matched, cli.ROOT_CMD, "json") || raw_json
+    let offline = m_flag(matched, cli.ROOT_CMD, "offline")
+    let home_opt = m_opt(matched, cli.ROOT_CMD, "home")
+    let sub = cli.chosen(matched, cli.ROOT_CMD)
+
+    // Non-TUI path delegates directly to run_cli (single production dispatch path)
+    if !(sub == ids.list_cmd && m_flag(matched, ids.list_cmd, "interactive")) {
+        let needs_new_tui = sub == ids.new_cmd
+            && m_opt(matched, ids.new_cmd, "source").is_none()
+            && should_use_tui(m_flag(matched, ids.new_cmd, "yes"), json_mode)
+        if !needs_new_tui {
+            return run_cli(args)
+        }
+    }
+
+    // Interactive TUI picker for `zpkg list --interactive` / `-i`
+    if sub == ids.list_cmd && m_flag(matched, ids.list_cmd, "interactive") {
+        if !should_use_tui(false, json_mode) {
+            emit_error(json_mode, "invalid_source", "zpkg list --interactive requires an interactive TTY (and cannot be combined with --json)")
+            return 1u8
+        }
+        let home_dir = zpkg.config.resolve_home(home_opt) catch {
+            e => { emit_error(json_mode, e.code(), e.message()); return 1u8 }
+        }
+        let cfg = zpkg.config.load_or_init(home_dir) catch {
+            e => { emit_error(json_mode, e.code(), e.message()); return 1u8 }
+        }
+        let kind_filter: Option<zpkg.manifest.StackKind> = if m_opt(matched, ids.list_cmd, "kind") is .Some(ks) {
+            let k = zpkg.manifest.parse_stack_kind(ks, "cli") catch {
+                e => { emit_error(json_mode, e.code(), e.message()); return 1u8 }
+            }
+            .Some(k)
+        } else {
+            .None
+        }
+        let hits = zpkg.tap.list_stacks(
+            cfg,
+            m_opt(matched, ids.list_cmd, "tap"),
+            kind_filter,
+            m_opt(matched, ids.list_cmd, "category"),
+            m_opt(matched, ids.list_cmd, "query"),
+        ) catch {
+            e => { emit_error(json_mode, e.code(), e.message()); return 1u8 }
+        }
+        if hits.is_empty() {
+            emit_error(json_mode, "tap_error", "no matching stacks in registered taps — run 'zpkg tap add <name> <source>' first")
+            return 1u8
+        }
+        if zpkg.tui_picker.pick_stack_tui(hits) is .Some(chosen) {
+            write_stdout_line(chosen)
+            return 0u8
+        }
+        return 1u8
+    }
+
+    // Interactive TUI picker when `zpkg new` is invoked without <source> in a real TTY
+    let home_dir = zpkg.config.resolve_home(home_opt) catch {
+        e => { emit_error(json_mode, e.code(), e.message()); return 1u8 }
+    }
+    let cfg = zpkg.config.load_or_init(home_dir) catch {
+        e => { emit_error(json_mode, e.code(), e.message()); return 1u8 }
+    }
+    let hits = zpkg.tap.list_stacks(cfg, .None, .None, .None, .None) catch {
+        e => { emit_error(json_mode, e.code(), e.message()); return 1u8 }
+    }
+    if hits.is_empty() {
+        emit_error(json_mode, "tap_error", "no stacks in registered taps — run 'zpkg tap add <name> <source>' or pass a local/Git source directly")
+        return 1u8
+    }
+    let .Some(chosen) = zpkg.tui_picker.pick_stack_tui(hits) else {
+        emit_error(json_mode, "invalid_source", "stack selection cancelled")
+        return 1u8
+    }
+
+    dispatch_matched(matched, ids, json_mode, offline, home_opt, .Some(chosen)) catch {
         e => {
             emit_error(json_mode, e.code(), e.message())
             1u8

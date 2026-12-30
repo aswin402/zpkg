@@ -32,7 +32,7 @@ test "cli parses global flags before or after subcommand and rejects unknown sub
         // --version exits 0
         let (vc, vout, _) = run_captured(["--version"])?
         assert vc == 0u8
-        assert vout.contains("0.0.1")
+        assert vout.contains("0.2.0")
 
         // Global flags BEFORE subcommand
         let (c1, o1, _) = run_captured(["--json", "--home", home.clone(), "tap", "list"])?
@@ -210,5 +210,70 @@ command = "echo updated"
         let (cuh, ouh, _) = run_captured(["--home", home.clone(), "update", "--dir", proj.clone(), "--dry-run", "--yes"])?
         assert cuh == 0u8
         assert ouh.contains("echo updated")
+    }
+}
+
+test "cli doctor outputs human and json reports with accurate exit codes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_doc_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let proj = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+
+        // Healthy environment -> exit 0
+        let (c1, o1, _) = run_captured(["--home", home.clone(), "doctor", "--dir", proj.clone()])?
+        assert c1 == 0u8
+        assert o1.contains("[ok]")
+        assert o1.contains("Git CLI")
+
+        let (c2, o2, _) = run_captured(["--home", home.clone(), "--json", "doctor", "--dir", proj.clone()])?
+        assert c2 == 0u8
+        let j2 = std.json.Value.parse(o2)?
+        let .Some(okv) = j2.get_view("ok") else { assert false; return }
+        assert okv.as_bool() == .Some(true)
+
+        // Corrupt zpkg.json -> exit 1
+        write_e2e(std.path.join(proj, "zpkg.json"), "{ broken")?
+        let (c3, o3, _) = run_captured(["--home", home, "--json", "doctor", "--dir", proj])?
+        assert c3 == 1u8
+        let j3 = std.json.Value.parse(o3)?
+        let .Some(ok3) = j3.get_view("ok") else { assert false; return }
+        assert ok3.as_bool() == .Some(false)
+    }
+}
+
+test "cli serve runs MCP initialize and zpkg_doctor end-to-end over stdio" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_serve_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let proj = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let reqs: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_doctor\",\"arguments\":{\"dir\":\"$proj\"}}}",
+        ]
+        let transcript = "${std.text.join(reqs, "\n")}\n"
+
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(transcript)
+            let code = run_cli(["--home", home, "serve", "--read-only"])
+            assert code == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines: Vec<str> = []
+            for l in out.lines() {
+                if !l.trim().is_empty() {
+                    lines.push(l.trim())
+                }
+            }
+            assert lines.len() == 2
+            let j1 = std.json.Value.parse(lines[0])?
+            let j2 = std.json.Value.parse(lines[1])?
+            assert j1.encode().contains("\"zpkg\"")
+            assert j2.encode().contains("home_config")
+        }
     }
 }
