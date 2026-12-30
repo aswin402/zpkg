@@ -1,0 +1,154 @@
+namespace zpkg.doctor
+
+priv fn wdoc(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(p) {
+        std.sys.Fs.make_dir_all(p)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn find_check(rep: DoctorReport, id: str) -> Option<CheckItem> {
+    for c in rep.checks {
+        if c.id == id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+test "doctor reports healthy environment, taps, cache, and project lock" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_doc_ok_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let tap_dir = tmp.join("local_tap")?
+        wdoc(std.path.join(tap_dir, "catalog.toml"), """
+name = "demo"
+description = "Demo tap"
+[[stacks]]
+name = "starter"
+kind = "project"
+source = "./stacks/starter"
+""")?
+        wdoc(std.path.join(tap_dir, "stacks/starter/stack.toml"), "name = \"starter\"\nversion = \"0.1.0\"\n")?
+        wdoc(std.path.join(tap_dir, "stacks/starter/template/hello.txt"), "hello\n")?
+
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        zpkg.tap.tap_add(mut cfg, "demo", tap_dir, true, false)?
+
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(
+            .Some("demo/starter"),
+            .Some(proj.clone()),
+            zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true },
+            cfg,
+        )?
+
+        let rep = run_doctor(.Some(home), proj)
+        assert rep.ok
+        assert rep.fail_count == 0
+        let .Some(c_git) = find_check(rep, "git") else { assert false; return }
+        assert c_git.status == CheckStatus.Ok
+        let .Some(c_sh) = find_check(rep, "sh") else { assert false; return }
+        assert c_sh.status == CheckStatus.Ok
+        let .Some(c_home) = find_check(rep, "home_config") else { assert false; return }
+        assert c_home.status == CheckStatus.Ok
+        let .Some(c_taps) = find_check(rep, "taps") else { assert false; return }
+        assert c_taps.status == CheckStatus.Ok
+        let .Some(c_proj) = find_check(rep, "project_lock") else { assert false; return }
+        assert c_proj.status == CheckStatus.Ok
+
+        let js = encode_doctor_report_json(rep)
+        let parsed = std.json.Value.parse(js)?
+        let .Some(okv) = parsed.get_view("ok") else { assert false; return }
+        assert okv.as_bool() == .Some(true)
+    }
+}
+
+test "doctor warns when zero taps registered and detects corrupt tap catalog" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_doc_tap_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let empty_dir = tmp.join("empty")?
+        std.sys.Fs.make_dir_all(empty_dir)?
+
+        let rep1 = run_doctor(.Some(home.clone()), empty_dir.clone())
+        assert rep1.ok
+        let .Some(t1) = find_check(rep1, "taps") else { assert false; return }
+        assert t1.status == CheckStatus.Warn
+
+        // Register a local tap then corrupt its catalog.toml
+        let tap_dir = tmp.join("bad_tap")?
+        wdoc(std.path.join(tap_dir, "catalog.toml"), "name = \"bad\"\n")?
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        zpkg.tap.tap_add(mut cfg, "bad", tap_dir.clone(), true, false)?
+        wdoc(std.path.join(tap_dir, "catalog.toml"), "not = [valid toml")?
+
+        let rep2 = run_doctor(.Some(home), empty_dir)
+        assert !rep2.ok
+        assert rep2.fail_count >= 1
+        let .Some(t2) = find_check(rep2, "taps") else { assert false; return }
+        assert t2.status == CheckStatus.Fail
+    }
+}
+
+test "doctor fails on corrupt zpkg.json and warns on missing local snapshot or missing tracked file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_doc_proj_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let stack_dir = tmp.join("stack")?
+        wdoc(std.path.join(stack_dir, "stack.toml"), "name = \"s\"\nversion = \"0.1.0\"\n")?
+        wdoc(std.path.join(stack_dir, "template/a.txt"), "hi\n")?
+
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(
+            .Some(stack_dir),
+            .Some(proj.clone()),
+            zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true },
+            cfg,
+        )?
+
+        // Prune base snapshots + delete tracked file -> doctor warns on project_lock
+        let _ = zpkg.source.clean_cache(cfg, false, true, true, proj.clone())?
+        std.sys.Fs.remove(std.path.join(proj, "a.txt"))?
+        let rep_warn = run_doctor(.Some(home.clone()), proj.clone())
+        let .Some(p_warn) = find_check(rep_warn, "project_lock") else { assert false; return }
+        assert p_warn.status == CheckStatus.Warn
+
+        // Corrupt zpkg.json -> doctor fails on project_lock
+        wdoc(std.path.join(proj, "zpkg.json"), "{ not json")?
+        let rep_fail = run_doctor(.Some(home), proj)
+        assert !rep_fail.ok
+        let .Some(p_fail) = find_check(rep_fail, "project_lock") else { assert false; return }
+        assert p_fail.status == CheckStatus.Fail
+    }
+}
+
+test "doctor detects missing git and sh when PATH is empty" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_doc_env_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let empty_dir = tmp.join("empty")?
+        std.sys.Fs.make_dir_all(empty_dir)?
+
+        let empty_env = std.sys.EnvMap.from([("PATH", "")])?
+        provide { std.sys.Env.Fixed(move empty_env) } {
+            let rep = run_doctor(.Some(home), empty_dir)
+            assert !rep.ok
+            let .Some(c_git) = find_check(rep, "git") else { assert false; return }
+            assert c_git.status == CheckStatus.Fail
+            let .Some(c_sh) = find_check(rep, "sh") else { assert false; return }
+            assert c_sh.status == CheckStatus.Fail
+            let .Some(c_blood) = find_check(rep, "blood") else { assert false; return }
+            assert c_blood.status == CheckStatus.Warn
+        }
+    }
+}

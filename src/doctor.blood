@@ -1,0 +1,424 @@
+namespace zpkg.doctor
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CheckItem {
+    pub id: str,
+    pub name: str,
+    pub status: CheckStatus,
+    pub detail: str,
+    pub fix_hint: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DoctorReport {
+    pub ok: bool,
+    pub ok_count: u64,
+    pub warn_count: u64,
+    pub fail_count: u64,
+    pub checks: Vec<CheckItem>,
+}
+
+pub fn check_status_str(s: CheckStatus) -> str {
+    match s {
+        .Ok => "ok",
+        .Warn => "warn",
+        .Fail => "fail",
+    }
+}
+
+priv fn find_executable_on_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    let dirs = std.path.split_paths(path_env)
+    for d in dirs {
+        if d.is_empty() {
+            continue
+        }
+        let candidate = std.path.join(d, bin)
+        let resolved = match try std.sys.Fs.resolve(candidate) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let st = try std.sys.Fs.stat(resolved)
+        if st is .Ok(s) {
+            if s.kind == std.sys.FileKind.File && (s.mode & 73u16) != 0u16 {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn first_line_trimmed(s: str) -> str {
+    let lines = s.lines()
+    for l in lines {
+        let t = l.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    ""
+}
+
+priv fn run_version_probe(bin_path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: bin_path.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    let line = first_line_trimmed(out.stdout)
+    if !line.is_empty() {
+        return .Some(line)
+    }
+    let err_line = first_line_trimmed(out.stderr)
+    if !err_line.is_empty() {
+        return .Some(err_line)
+    }
+    .None
+}
+
+priv fn check_tool(
+    id: str,
+    name: str,
+    bin: str,
+    version_args: Vec<str>,
+    required: bool,
+    fix_hint: str,
+) -> CheckItem needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match find_executable_on_path(bin) {
+        .Some(resolved) => {
+            let detail = if !version_args.is_empty() {
+                if run_version_probe(resolved, version_args) is .Some(ver) {
+                    "$ver ($resolved)"
+                } else {
+                    "found at $resolved"
+                }
+            } else {
+                "found at $resolved"
+            }
+            CheckItem {
+                id: id.clone(),
+                name: name.clone(),
+                status: CheckStatus.Ok,
+                detail,
+                fix_hint: "",
+            }
+        }
+        .None => {
+            let st = if required { CheckStatus.Fail } else { CheckStatus.Warn }
+            let suffix = if required { "not found on PATH" } else { "not found on PATH (optional)" }
+            CheckItem {
+                id: id.clone(),
+                name: name.clone(),
+                status: st,
+                detail: "'$bin' $suffix",
+                fix_hint: fix_hint.clone(),
+            }
+        }
+    }
+}
+
+priv fn load_config_readonly(home_opt: Option<str>) -> (Option<zpkg.config.GlobalConfig>, CheckItem) needs { std.sys.Env, std.sys.Fs } {
+    let home_dir = match try zpkg.config.resolve_home(home_opt) {
+        .Ok(h) => h,
+        .Err(e) => {
+            return (
+                .None,
+                CheckItem {
+                    id: "home_config",
+                    name: "zpkg home & config",
+                    status: CheckStatus.Fail,
+                    detail: e.message(),
+                    fix_hint: "Pass --home <PATH> or set ZPKG_HOME / HOME",
+                },
+            )
+        }
+    }
+    let empty_cfg = zpkg.config.GlobalConfig { home_dir: home_dir.clone(), default_trust: false, taps: [] }
+    let cfg_path = empty_cfg.config_path()
+    let has_cfg = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    if !has_cfg {
+        return (
+            .Some(empty_cfg),
+            CheckItem {
+                id: "home_config",
+                name: "zpkg home & config",
+                status: CheckStatus.Ok,
+                detail: "$home_dir (not yet initialized)",
+                fix_hint: "",
+            },
+        )
+    }
+    match try zpkg.config.load_or_init(home_dir) {
+        .Ok(cfg) => (
+            .Some(cfg),
+            CheckItem {
+                id: "home_config",
+                name: "zpkg home & config",
+                status: CheckStatus.Ok,
+                detail: "$cfg_path valid",
+                fix_hint: "",
+            },
+        ),
+        .Err(e) => (
+            .None,
+            CheckItem {
+                id: "home_config",
+                name: "zpkg home & config",
+                status: CheckStatus.Fail,
+                detail: e.message(),
+                fix_hint: "Fix or recreate $cfg_path",
+            },
+        ),
+    }
+}
+
+priv fn check_taps(cfg: zpkg.config.GlobalConfig) -> CheckItem needs { std.sys.Fs } {
+    if cfg.taps.is_empty() {
+        return CheckItem {
+            id: "taps",
+            name: "Registered taps",
+            status: CheckStatus.Warn,
+            detail: "0 taps registered",
+            fix_hint: "Run 'zpkg tap add <name> <source>' or pass any local/Git source directly to 'zpkg new'",
+        }
+    }
+    let total_stacks: u64 = 0
+    let broken: Vec<str> = []
+    for t in cfg.taps {
+        match try zpkg.tap.list_stacks(cfg, .Some(t.name.clone()), .None, .None, .None) {
+            .Ok(hits) => {
+                total_stacks += hits.len()
+            }
+            .Err(e) => {
+                broken.push("${t.name}: ${e.message()}")
+            }
+        }
+    }
+    if !broken.is_empty() {
+        return CheckItem {
+            id: "taps",
+            name: "Registered taps",
+            status: CheckStatus.Fail,
+            detail: std.text.join(broken, "; "),
+            fix_hint: "Run 'zpkg tap update' or remove/re-add broken taps with 'zpkg tap remove <name>'",
+        }
+    }
+    CheckItem {
+        id: "taps",
+        name: "Registered taps",
+        status: CheckStatus.Ok,
+        detail: "${cfg.taps.len()} tap(s), $total_stacks stack(s) healthy",
+        fix_hint: "",
+    }
+}
+
+priv fn check_cache(cfg: zpkg.config.GlobalConfig) -> CheckItem needs { std.sys.Fs } {
+    match try zpkg.source.list_cache(cfg) {
+        .Ok(entries) => {
+            let repo_count: u64 = 0
+            let snap_count: u64 = 0
+            let total_bytes: u64 = 0
+            for e in entries {
+                if e.kind == "repo" {
+                    repo_count += 1
+                } else {
+                    snap_count += 1
+                }
+                total_bytes += e.bytes
+            }
+            CheckItem {
+                id: "cache",
+                name: "Local cache",
+                status: CheckStatus.Ok,
+                detail: "$repo_count repo(s), $snap_count snapshot(s) ($total_bytes bytes)",
+                fix_hint: "",
+            }
+        }
+        .Err(e) => CheckItem {
+            id: "cache",
+            name: "Local cache",
+            status: CheckStatus.Fail,
+            detail: e.message(),
+            fix_hint: "Check permissions on ${cfg.home_dir}/cache or run 'zpkg cache clean'",
+        },
+    }
+}
+
+priv fn check_project_lock(cfg: zpkg.config.GlobalConfig, project_dir: str) -> CheckItem needs { std.sys.Fs } {
+    let dir = if project_dir.trim().is_empty() { "." } else { project_dir.trim() }
+    let lock_path = std.path.join(dir, "zpkg.json")
+    let exists = std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return CheckItem {
+            id: "project_lock",
+            name: "Project lock (zpkg.json)",
+            status: CheckStatus.Ok,
+            detail: "no zpkg.json in '$dir'",
+            fix_hint: "",
+        }
+    }
+    let raw = std.sys.Fs.read(lock_path) catch {
+        e => {
+            return CheckItem {
+                id: "project_lock",
+                name: "Project lock (zpkg.json)",
+                status: CheckStatus.Fail,
+                detail: "failed to read $lock_path: $e",
+                fix_hint: "Check file permissions on $lock_path",
+            }
+        }
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => {
+            return CheckItem {
+                id: "project_lock",
+                name: "Project lock (zpkg.json)",
+                status: CheckStatus.Fail,
+                detail: "$lock_path is not valid UTF-8",
+                fix_hint: "Restore a valid UTF-8 zpkg.json from git",
+            }
+        }
+    }
+    let lock = match try zpkg.manifest.parse_project_lock(text, lock_path) {
+        .Ok(l) => l,
+        .Err(e) => {
+            return CheckItem {
+                id: "project_lock",
+                name: "Project lock (zpkg.json)",
+                status: CheckStatus.Fail,
+                detail: e.message(),
+                fix_hint: "Fix JSON or schema_version in $lock_path",
+            }
+        }
+    }
+
+    let warns: Vec<str> = []
+    let errs: Vec<str> = []
+    let missing_files: u64 = 0
+    for entry in lock.applied {
+        if !entry.base_snapshot.is_empty() {
+            match try zpkg.source.load_snapshot(cfg, entry.base_snapshot) {
+                .Ok(.Some(_)) => {}
+                .Ok(.None) => {
+                    if entry.rev.is_empty() {
+                        warns.push("entry '${entry.id}' missing local base snapshot (2-way fallback only)")
+                    }
+                }
+                .Err(e) => {
+                    errs.push("entry '${entry.id}' corrupt snapshot: ${e.message()}")
+                }
+            }
+        }
+        entry.files.for_each { rel, _ =>
+            let full = std.path.join(dir, rel)
+            let ok_f = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+            if !ok_f {
+                missing_files += 1
+            }
+        }
+    }
+    if missing_files > 0 {
+        warns.push("$missing_files tracked file(s) missing from '$dir'")
+    }
+    if !errs.is_empty() {
+        return CheckItem {
+            id: "project_lock",
+            name: "Project lock (zpkg.json)",
+            status: CheckStatus.Fail,
+            detail: std.text.join(errs, "; "),
+            fix_hint: "Clean corrupt snapshots with 'zpkg cache clean --snapshots --force'",
+        }
+    }
+    if !warns.is_empty() {
+        return CheckItem {
+            id: "project_lock",
+            name: "Project lock (zpkg.json)",
+            status: CheckStatus.Warn,
+            detail: std.text.join(warns, "; "),
+            fix_hint: "Run 'zpkg diff --dir $dir' to inspect project drift",
+        }
+    }
+    CheckItem {
+        id: "project_lock",
+        name: "Project lock (zpkg.json)",
+        status: CheckStatus.Ok,
+        detail: "${lock.applied.len()} applied entry/entries healthy in '$lock_path'",
+        fix_hint: "",
+    }
+}
+
+pub fn run_doctor(
+    home_opt: Option<str>,
+    project_dir: str,
+) -> DoctorReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let checks: Vec<CheckItem> = []
+    checks.push(check_tool("git", "Git CLI", "git", ["--version"], true, "Install git and ensure it is on PATH"))
+    checks.push(check_tool("sh", "POSIX Shell", "sh", [], true, "Ensure a POSIX 'sh' binary is available on PATH"))
+    checks.push(check_tool("blood", "Blood Toolchain", "blood", ["--version"], false, "Install Blood if building native Blood stacks"))
+
+    let (cfg_opt, home_check) = load_config_readonly(home_opt)
+    checks.push(home_check)
+    if cfg_opt is .Some(cfg) {
+        checks.push(check_taps(cfg))
+        checks.push(check_cache(cfg))
+        checks.push(check_project_lock(cfg, project_dir))
+    }
+
+    let ok_count: u64 = 0
+    let warn_count: u64 = 0
+    let fail_count: u64 = 0
+    for c in checks {
+        match c.status {
+            .Ok => ok_count += 1,
+            .Warn => warn_count += 1,
+            .Fail => fail_count += 1,
+        }
+    }
+    DoctorReport {
+        ok: fail_count == 0,
+        ok_count,
+        warn_count,
+        fail_count,
+        checks,
+    }
+}
+
+pub fn encode_doctor_report_json(rep: DoctorReport) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", rep.ok)
+        w.field_object("summary") { mut w =>
+            w.field_u64("ok", rep.ok_count)
+            w.field_u64("warn", rep.warn_count)
+            w.field_u64("fail", rep.fail_count)
+        }
+        w.field_array("checks") { mut w =>
+            for c in rep.checks {
+                w.object { mut w =>
+                    w.field_str("id", c.id)
+                    w.field_str("name", c.name)
+                    w.field_str("status", check_status_str(c.status))
+                    w.field_str("detail", c.detail)
+                    w.field_str("fix_hint", c.fix_hint)
+                }
+            }
+        }
+    }
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
