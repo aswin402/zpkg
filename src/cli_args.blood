@@ -1,0 +1,781 @@
+namespace zpkg.cli_args
+
+pub const ZPKG_VERSION: str = "0.1.0"
+
+priv fn flag_attrs(long_name: str, short_name: str, help_txt: str) -> cli.Attrs {
+    cli.Attrs {
+        role: cli.ArgRole.Flag { short: short_name.clone(), long: long_name.clone() },
+        help: help_txt.clone(),
+    }
+}
+
+priv fn opt_attrs(long_name: str, short_name: str, val_name: str, help_txt: str) -> cli.Attrs {
+    cli.Attrs {
+        role: cli.ArgRole.Option { short: short_name.clone(), long: long_name.clone(), value_name: val_name.clone() },
+        help: help_txt.clone(),
+    }
+}
+
+priv fn pos_attrs(val_name: str, help_txt: str) -> cli.Attrs {
+    cli.Attrs {
+        role: cli.ArgRole.Positional { value_name: val_name.clone() },
+        help: help_txt.clone(),
+    }
+}
+
+@derive(Copy)
+priv struct CmdIds {
+    new_cmd: cli.CmdId,
+    apply_cmd: cli.CmdId,
+    list_cmd: cli.CmdId,
+    show_cmd: cli.CmdId,
+    diff_cmd: cli.CmdId,
+    update_cmd: cli.CmdId,
+    init_stack_cmd: cli.CmdId,
+    tap_cmd: cli.CmdId,
+    tap_add_cmd: cli.CmdId,
+    tap_list_cmd: cli.CmdId,
+    tap_update_cmd: cli.CmdId,
+    tap_remove_cmd: cli.CmdId,
+    cache_cmd: cli.CmdId,
+    cache_list_cmd: cli.CmdId,
+    cache_clean_cmd: cli.CmdId,
+}
+
+priv fn build_spec() -> (cli.Spec, CmdIds) {
+    let s = cli.root("zpkg", "Zero-hardcoded composable project scaffolder and 3-way drift engine")
+    s = cli.with_version(move s, ZPKG_VERSION)
+
+    // Global options on ROOT_CMD (inherited by all subcommands)
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "json", cli.Kind.Flag, flag_attrs("json", "", "Output structured JSON"))
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "offline", cli.Kind.Flag, flag_attrs("offline", "", "Disallow all network operations"))
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "home", cli.Kind.Maybe, opt_attrs("home", "", "PATH", "Override ~/.zpkg home directory"))
+
+    // 1. new
+    let new_cmd = cli.sub(mut s, cli.ROOT_CMD, "new", "Scaffold a new project from a stack source")
+    let _ = cli.arg(mut s, new_cmd, "source", cli.Kind.Maybe, pos_attrs("SOURCE", "Stack source (tap alias, local dir, or Git URL/shorthand)"))
+    let _ = cli.arg(mut s, new_cmd, "target_dir", cli.Kind.Maybe, pos_attrs("TARGET_DIR", "Target directory to create"))
+    let _ = cli.arg(mut s, new_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Set template variable (repeatable)"))
+    let _ = cli.arg(mut s, new_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Git branch, tag, or commit SHA"))
+    let _ = cli.arg(mut s, new_cmd, "subdir", cli.Kind.Maybe, opt_attrs("subdir", "", "PATH", "Subdirectory inside Git repository"))
+    let _ = cli.arg(mut s, new_cmd, "manager", cli.Kind.Maybe, opt_attrs("manager", "", "BIN", "Override package manager binary"))
+    let _ = cli.arg(mut s, new_cmd, "id", cli.Kind.Maybe, opt_attrs("id", "", "ID", "Custom applied entry id"))
+    let _ = cli.arg(mut s, new_cmd, "force", cli.Kind.Flag, flag_attrs("force", "", "Allow scaffolding into a non-empty directory"))
+    let _ = cli.arg(mut s, new_cmd, "trust", cli.Kind.Flag, flag_attrs("trust", "", "Trust remote hooks and installers for this run"))
+    let _ = cli.arg(mut s, new_cmd, "no_hooks", cli.Kind.Flag, flag_attrs("no-hooks", "", "Skip all lifecycle hooks"))
+    let _ = cli.arg(mut s, new_cmd, "no_install", cli.Kind.Flag, flag_attrs("no-install", "", "Skip all install commands"))
+    let _ = cli.arg(mut s, new_cmd, "dry_run", cli.Kind.Flag, flag_attrs("dry-run", "", "Preview planned files and commands without writing"))
+    let _ = cli.arg(mut s, new_cmd, "yes", cli.Kind.Flag, flag_attrs("yes", "y", "Accept defaults without interactive prompts"))
+
+    // 2. apply
+    let apply_cmd = cli.sub(mut s, cli.ROOT_CMD, "apply", "Apply a composable layer/brick onto an existing project")
+    let _ = cli.arg(mut s, apply_cmd, "source", cli.Kind.One, pos_attrs("SOURCE", "Layer/brick source"))
+    let _ = cli.arg(mut s, apply_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+    let _ = cli.arg(mut s, apply_cmd, "id", cli.Kind.Maybe, opt_attrs("id", "", "ID", "Custom applied entry id"))
+    let _ = cli.arg(mut s, apply_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Set template variable (repeatable)"))
+    let _ = cli.arg(mut s, apply_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Git branch, tag, or commit SHA"))
+    let _ = cli.arg(mut s, apply_cmd, "subdir", cli.Kind.Maybe, opt_attrs("subdir", "", "PATH", "Subdirectory inside Git repository"))
+    let _ = cli.arg(mut s, apply_cmd, "manager", cli.Kind.Maybe, opt_attrs("manager", "", "BIN", "Override package manager binary"))
+    let _ = cli.arg(mut s, apply_cmd, "force", cli.Kind.Flag, flag_attrs("force", "", "Overwrite conflicting files"))
+    let _ = cli.arg(mut s, apply_cmd, "trust", cli.Kind.Flag, flag_attrs("trust", "", "Trust remote hooks and installers"))
+    let _ = cli.arg(mut s, apply_cmd, "no_hooks", cli.Kind.Flag, flag_attrs("no-hooks", "", "Skip all lifecycle hooks"))
+    let _ = cli.arg(mut s, apply_cmd, "no_install", cli.Kind.Flag, flag_attrs("no-install", "", "Skip all install commands"))
+    let _ = cli.arg(mut s, apply_cmd, "dry_run", cli.Kind.Flag, flag_attrs("dry-run", "", "Preview planned overlays without writing"))
+    let _ = cli.arg(mut s, apply_cmd, "yes", cli.Kind.Flag, flag_attrs("yes", "y", "Accept defaults without interactive prompts"))
+
+    // 3. list
+    let list_cmd = cli.sub(mut s, cli.ROOT_CMD, "list", "List stacks across registered taps")
+    let _ = cli.arg(mut s, list_cmd, "tap", cli.Kind.Maybe, opt_attrs("tap", "", "NAME", "Filter by tap name"))
+    let _ = cli.arg(mut s, list_cmd, "kind", cli.Kind.Maybe, opt_attrs("kind", "", "KIND", "Filter by kind (project|layer)"))
+    let _ = cli.arg(mut s, list_cmd, "category", cli.Kind.Maybe, opt_attrs("category", "", "CAT", "Filter by category"))
+    let _ = cli.arg(mut s, list_cmd, "query", cli.Kind.Maybe, opt_attrs("query", "q", "TEXT", "Fuzzy search filter"))
+
+    // 4. show
+    let show_cmd = cli.sub(mut s, cli.ROOT_CMD, "show", "Inspect stack metadata, layers, vars, files, and hooks")
+    let _ = cli.arg(mut s, show_cmd, "source", cli.Kind.One, pos_attrs("SOURCE", "Stack source to inspect"))
+    let _ = cli.arg(mut s, show_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Git branch, tag, or commit SHA"))
+    let _ = cli.arg(mut s, show_cmd, "subdir", cli.Kind.Maybe, opt_attrs("subdir", "", "PATH", "Subdirectory inside Git repository"))
+
+    // 5. diff
+    let diff_cmd = cli.sub(mut s, cli.ROOT_CMD, "diff", "Show 3-way drift against upstream stack templates")
+    let _ = cli.arg(mut s, diff_cmd, "id", cli.Kind.Maybe, pos_attrs("ID", "Applied stack/layer id (default: all)"))
+    let _ = cli.arg(mut s, diff_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+    let _ = cli.arg(mut s, diff_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Target Git ref override"))
+    let _ = cli.arg(mut s, diff_cmd, "prerelease", cli.Kind.Flag, flag_attrs("prerelease", "", "Include prerelease SemVer tags"))
+    let _ = cli.arg(mut s, diff_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Override template variable"))
+    let _ = cli.arg(mut s, diff_cmd, "exit_code", cli.Kind.Flag, flag_attrs("exit-code", "", "Exit with code 2 when drift is detected"))
+
+    // 6. update
+    let update_cmd = cli.sub(mut s, cli.ROOT_CMD, "update", "Non-destructive 3-way merge upgrade from upstream templates")
+    let _ = cli.arg(mut s, update_cmd, "id", cli.Kind.Maybe, pos_attrs("ID", "Applied stack/layer id (default: all)"))
+    let _ = cli.arg(mut s, update_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+    let _ = cli.arg(mut s, update_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Target Git ref override"))
+    let _ = cli.arg(mut s, update_cmd, "prerelease", cli.Kind.Flag, flag_attrs("prerelease", "", "Include prerelease SemVer tags"))
+    let _ = cli.arg(mut s, update_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Override template variable"))
+    let _ = cli.arg(mut s, update_cmd, "conflict", cli.Kind.Maybe, opt_attrs("conflict", "", "MODE", "Conflict strategy: inline|rej|keep-local|take-upstream"))
+    let _ = cli.arg(mut s, update_cmd, "force", cli.Kind.Flag, flag_attrs("force", "", "Run post_update hooks even when conflicts remain"))
+    let _ = cli.arg(mut s, update_cmd, "dry_run", cli.Kind.Flag, flag_attrs("dry-run", "", "Preview 3-way update without writing"))
+    let _ = cli.arg(mut s, update_cmd, "trust", cli.Kind.Flag, flag_attrs("trust", "", "Trust remote post_update hooks"))
+    let _ = cli.arg(mut s, update_cmd, "no_hooks", cli.Kind.Flag, flag_attrs("no-hooks", "", "Skip post_update hooks"))
+    let _ = cli.arg(mut s, update_cmd, "yes", cli.Kind.Flag, flag_attrs("yes", "y", "Accept defaults without interactive prompts"))
+
+    // 7. init-stack
+    let init_stack_cmd = cli.sub(mut s, cli.ROOT_CMD, "init-stack", "Create a starter stack.toml and template/ directory")
+    let _ = cli.arg(mut s, init_stack_cmd, "name", cli.Kind.One, pos_attrs("NAME", "Name for the new stack"))
+    let _ = cli.arg(mut s, init_stack_cmd, "kind", cli.Kind.Maybe, opt_attrs("kind", "", "KIND", "Stack kind: project (default) or layer"))
+    let _ = cli.arg(mut s, init_stack_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Output directory (default: ./<name>)"))
+
+    // 8. tap
+    let tap_cmd = cli.sub(mut s, cli.ROOT_CMD, "tap", "Manage decentralized Git or local stack catalogs")
+    let tap_add_cmd = cli.sub(mut s, tap_cmd, "add", "Register a stack tap")
+    let _ = cli.arg(mut s, tap_add_cmd, "name", cli.Kind.One, pos_attrs("NAME", "Alias for this tap"))
+    let _ = cli.arg(mut s, tap_add_cmd, "source", cli.Kind.One, pos_attrs("SOURCE", "Git URL/shorthand or local directory"))
+    let _ = cli.arg(mut s, tap_add_cmd, "trusted", cli.Kind.Flag, flag_attrs("trusted", "", "Mark stacks inside this tap repo as trusted"))
+
+    let tap_list_cmd = cli.sub(mut s, tap_cmd, "list", "List registered taps")
+
+    let tap_update_cmd = cli.sub(mut s, tap_cmd, "update", "Fetch latest catalog commits for registered taps")
+    let _ = cli.arg(mut s, tap_update_cmd, "name", cli.Kind.Maybe, pos_attrs("NAME", "Specific tap name (default: all)"))
+
+    let tap_remove_cmd = cli.sub(mut s, tap_cmd, "remove", "Unregister a tap and delete its local clone")
+    let _ = cli.arg(mut s, tap_remove_cmd, "name", cli.Kind.One, pos_attrs("NAME", "Tap name to remove"))
+
+    // 9. cache
+    let cache_cmd = cli.sub(mut s, cli.ROOT_CMD, "cache", "Inspect or clean local repo and snapshot caches")
+    let cache_list_cmd = cli.sub(mut s, cache_cmd, "list", "List cached repos and snapshots with sizes")
+
+    let cache_clean_cmd = cli.sub(mut s, cache_cmd, "clean", "Remove cached repos and/or base snapshots")
+    let _ = cli.arg(mut s, cache_clean_cmd, "repos", cli.Kind.Flag, flag_attrs("repos", "", "Clean cached git repositories (default)"))
+    let _ = cli.arg(mut s, cache_clean_cmd, "snapshots", cli.Kind.Flag, flag_attrs("snapshots", "", "Clean cached base snapshots"))
+    let _ = cli.arg(mut s, cache_clean_cmd, "all", cli.Kind.Flag, flag_attrs("all", "", "Clean both repos and snapshots"))
+    let _ = cli.arg(mut s, cache_clean_cmd, "force", cli.Kind.Flag, flag_attrs("force", "", "Do not spare snapshots referenced by ./zpkg.json"))
+    let _ = cli.arg(mut s, cache_clean_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory for active snapshot check (default: .)"))
+
+    let ids = CmdIds {
+        new_cmd,
+        apply_cmd,
+        list_cmd,
+        show_cmd,
+        diff_cmd,
+        update_cmd,
+        init_stack_cmd,
+        tap_cmd,
+        tap_add_cmd,
+        tap_list_cmd,
+        tap_update_cmd,
+        tap_remove_cmd,
+        cache_cmd,
+        cache_list_cmd,
+        cache_clean_cmd,
+    }
+    (s, ids)
+}
+
+priv fn m_flag(m: cli.Matches, cmd: cli.CmdId, field: str) -> bool {
+    let vals = cli.texts(m, cmd, field)
+    !vals.is_empty() && vals[vals.len() - 1] == "true"
+}
+
+priv fn m_opt(m: cli.Matches, cmd: cli.CmdId, field: str) -> Option<str> {
+    let vals = cli.texts(m, cmd, field)
+    if vals.is_empty() {
+        .None
+    } else {
+        .Some(vals[vals.len() - 1].clone())
+    }
+}
+
+priv fn m_vars(m: cli.Matches, cmd: cli.CmdId) -> std.OrderedMap<str, str> fails { zpkg.error.ZpkgError } {
+    let raw_list = cli.texts(m, cmd, "var")
+    let out = std.OrderedMap.new<str, str>()
+    for item in raw_list {
+        let split_res = try std.text.split_once(item, "=")
+        match split_res {
+            .Ok(pair) => {
+                let k = pair.before.trim()
+                if k.is_empty() {
+                    fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid --var '$item' (expected key=value)" }
+                }
+                out.insert(k, pair.after)
+            }
+            .Err(_) => fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid --var '$item' (expected key=value)" },
+        }
+    }
+    out
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+}
+
+priv fn emit_error(json_mode: bool, code: str, msg: str) needs { std.sys.Stdio } {
+    if json_mode {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", false)
+            w.field_str("code", code)
+            w.field_str("error", msg)
+        }
+        write_stdout_line(w.finish())
+    } else {
+        std.sys.Stdio.eprintln("error [$code]: $msg")
+    }
+}
+
+priv fn emit_scaffold_report(rep: zpkg.scaffold.ScaffoldReport, json_mode: bool) needs { std.sys.Stdio } {
+    if json_mode {
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("target_dir", rep.target_dir)
+            w.field_str("stack_id", rep.stack_id)
+            w.field_str("stack_version", rep.stack_version)
+            w.field_bool("dry_run", rep.dry_run)
+            w.field_array("files") { mut w =>
+                for f in rep.files {
+                    w.object { mut w =>
+                        w.field_str("path", f.path)
+                        w.field_str("action", f.action)
+                    }
+                }
+            }
+            w.field_array("commands") { mut w =>
+                for c in rep.commands {
+                    w.object { mut w =>
+                        w.field_str("kind", c.kind)
+                        w.field_str("name", c.name)
+                        w.field_str("command", c.command)
+                        w.field_str("origin", c.origin)
+                        w.field_str("status", c.status)
+                    }
+                }
+            }
+            w.field_array("warnings") { mut w =>
+                for warn in rep.warnings {
+                    w.str(warn)
+                }
+            }
+        }
+        let compact = w.finish()
+        let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+        write_stdout_line(pretty)
+    } else {
+        let prefix = if rep.dry_run { "[dry-run] " } else { "" }
+        write_stdout_line("${prefix}${rep.stack_id} v${rep.stack_version} -> ${rep.target_dir} (${rep.files.len()} files)")
+        for f in rep.files {
+            write_stdout_line("  ${f.action}: ${f.path}")
+        }
+        for c in rep.commands {
+            write_stdout_line("  [${c.status}] ${c.kind}: ${c.name} (${c.command})")
+        }
+        for warn in rep.warnings {
+            std.sys.Stdio.eprintln("warning: $warn")
+        }
+    }
+}
+
+priv fn write_entry_drift_json(mut w: std.json.Writer, ed: zpkg.drift.EntryDrift) {
+    w.object { mut w =>
+        w.field_str("id", ed.id)
+        w.field_str("old_ref", ed.old_ref)
+        w.field_str("new_ref", ed.new_ref)
+        w.field_str("old_rev", ed.old_rev)
+        w.field_str("new_rev", ed.new_rev)
+        w.field_bool("two_way_fallback", ed.two_way_fallback)
+        w.field_array("files") { mut w =>
+            for f in ed.files {
+                w.object { mut w =>
+                    w.field_str("path", f.path)
+                    w.field_str("status", zpkg.drift.file_status_str(f.status))
+                    w.field_str("unified_diff", f.unified_diff)
+                    w.field_str("rej_path", f.rej_path)
+                }
+            }
+        }
+        w.field_array("warnings") { mut w =>
+            for warn in ed.warnings {
+                w.str(warn)
+            }
+        }
+    }
+}
+
+priv fn dispatch_matched(
+    m: cli.Matches,
+    ids: CmdIds,
+    json_mode: bool,
+    offline: bool,
+    home_opt: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let sub = cli.chosen(m, cli.ROOT_CMD)
+
+    // init-stack does not require ~/.zpkg home initialization
+    if sub == ids.init_stack_cmd {
+        let name = m_opt(m, ids.init_stack_cmd, "name") ?? ""
+        let kind_s = m_opt(m, ids.init_stack_cmd, "kind") ?? "project"
+        let kind = zpkg.manifest.parse_stack_kind(kind_s, "cli")?
+        let dir = m_opt(m, ids.init_stack_cmd, "dir") ?? name.clone()
+        let created = zpkg.scaffold.run_init_stack(name, kind, dir)?
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", true)
+                w.field_str("dir", dir)
+                w.field_array("files") { mut w =>
+                    for f in created { w.str(f) }
+                }
+            }
+            write_stdout_line(w.finish())
+        } else {
+            write_stdout_line("Initialized stack '$name' in $dir")
+            for f in created { write_stdout_line("  created: $f") }
+        }
+        return 0u8
+    }
+
+    let home_dir = zpkg.config.resolve_home(home_opt)?
+    let cfg = zpkg.config.load_or_init(home_dir)?
+
+    if sub == ids.new_cmd {
+        let opts = zpkg.scaffold.ScaffoldOptions {
+            ref_override: m_opt(m, ids.new_cmd, "ref"),
+            subdir_override: m_opt(m, ids.new_cmd, "subdir"),
+            vars: m_vars(m, ids.new_cmd)?,
+            manager: m_opt(m, ids.new_cmd, "manager"),
+            custom_id: m_opt(m, ids.new_cmd, "id"),
+            force: m_flag(m, ids.new_cmd, "force"),
+            trust: m_flag(m, ids.new_cmd, "trust"),
+            no_hooks: m_flag(m, ids.new_cmd, "no_hooks"),
+            no_install: m_flag(m, ids.new_cmd, "no_install"),
+            dry_run: m_flag(m, ids.new_cmd, "dry_run"),
+            yes: m_flag(m, ids.new_cmd, "yes"),
+            offline,
+            json_mode,
+        }
+        let rep = zpkg.scaffold.run_new(
+            m_opt(m, ids.new_cmd, "source"),
+            m_opt(m, ids.new_cmd, "target_dir"),
+            opts,
+            cfg,
+        )?
+        emit_scaffold_report(rep, json_mode)
+        return 0u8
+    }
+
+    if sub == ids.apply_cmd {
+        let src = m_opt(m, ids.apply_cmd, "source") ?? ""
+        let proj_dir = m_opt(m, ids.apply_cmd, "dir") ?? "."
+        let opts = zpkg.scaffold.ScaffoldOptions {
+            ref_override: m_opt(m, ids.apply_cmd, "ref"),
+            subdir_override: m_opt(m, ids.apply_cmd, "subdir"),
+            vars: m_vars(m, ids.apply_cmd)?,
+            manager: m_opt(m, ids.apply_cmd, "manager"),
+            custom_id: m_opt(m, ids.apply_cmd, "id"),
+            force: m_flag(m, ids.apply_cmd, "force"),
+            trust: m_flag(m, ids.apply_cmd, "trust"),
+            no_hooks: m_flag(m, ids.apply_cmd, "no_hooks"),
+            no_install: m_flag(m, ids.apply_cmd, "no_install"),
+            dry_run: m_flag(m, ids.apply_cmd, "dry_run"),
+            yes: m_flag(m, ids.apply_cmd, "yes"),
+            offline,
+            json_mode,
+        }
+        let rep = zpkg.scaffold.run_apply(src, proj_dir, opts, cfg)?
+        emit_scaffold_report(rep, json_mode)
+        return 0u8
+    }
+
+    if sub == ids.list_cmd {
+        let kind_filter: Option<zpkg.manifest.StackKind> = if m_opt(m, ids.list_cmd, "kind") is .Some(ks) {
+            .Some(zpkg.manifest.parse_stack_kind(ks, "cli")?)
+        } else {
+            .None
+        }
+        let hits = zpkg.tap.list_stacks(
+            cfg,
+            m_opt(m, ids.list_cmd, "tap"),
+            kind_filter,
+            m_opt(m, ids.list_cmd, "category"),
+            m_opt(m, ids.list_cmd, "query"),
+        )?
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", true)
+                w.field_array("stacks") { mut w =>
+                    for h in hits {
+                        w.object { mut w =>
+                            w.field_str("tap", h.tap_name)
+                            w.field_str("name", h.entry.name)
+                            w.field_str("kind", zpkg.manifest.stack_kind_str(h.entry.kind))
+                            w.field_str("description", h.entry.description)
+                            w.field_str("source", h.entry.source)
+                        }
+                    }
+                }
+            }
+            write_stdout_line(w.finish())
+        } else if hits.is_empty() {
+            if cfg.taps.is_empty() {
+                write_stdout_line("No taps registered. Run 'zpkg tap add <name> <source>' or pass any local/Git source directly to 'zpkg new'.")
+            } else {
+                write_stdout_line("No matching stacks found.")
+            }
+        } else {
+            for h in hits {
+                let ks = zpkg.manifest.stack_kind_str(h.entry.kind)
+                write_stdout_line("${h.tap_name}/${h.entry.name} [$ks] — ${h.entry.description}")
+            }
+        }
+        return 0u8
+    }
+
+    if sub == ids.show_cmd {
+        let src = m_opt(m, ids.show_cmd, "source") ?? ""
+        let rep = zpkg.scaffold.run_show(
+            src,
+            m_opt(m, ids.show_cmd, "ref"),
+            m_opt(m, ids.show_cmd, "subdir"),
+            offline,
+            cfg,
+        )?
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", true)
+                w.field_str("name", rep.manifest.name)
+                w.field_str("version", rep.manifest.version)
+                w.field_str("kind", zpkg.manifest.stack_kind_str(rep.manifest.kind))
+                w.field_str("description", rep.manifest.description)
+                w.field_str("source", rep.resolved.canonical_source)
+                w.field_bool("trusted", rep.resolved.trusted)
+                w.field_array("layers") { mut w =>
+                    for l in rep.layers { w.str(l.id) }
+                }
+                w.field_array("files") { mut w =>
+                    for fp in rep.file_paths { w.str(fp) }
+                }
+                w.field_array("hooks") { mut w =>
+                    for ph in rep.hooks {
+                        w.object { mut w =>
+                            w.field_str("phase", zpkg.manifest.hook_phase_str(ph.hook.phase))
+                            w.field_str("name", ph.hook.name)
+                            w.field_str("command", ph.hook.command)
+                            w.field_bool("trusted", ph.trusted)
+                        }
+                    }
+                }
+            }
+            write_stdout_line(w.finish())
+        } else {
+            write_stdout_line("name:        ${rep.manifest.name}")
+            write_stdout_line("version:     ${rep.manifest.version}")
+            write_stdout_line("kind:        ${zpkg.manifest.stack_kind_str(rep.manifest.kind)}")
+            write_stdout_line("description: ${rep.manifest.description}")
+            write_stdout_line("source:      ${rep.resolved.canonical_source}")
+            write_stdout_line("trusted:     ${rep.resolved.trusted}")
+            if !rep.layers.is_empty() {
+                write_stdout_line("layers:")
+                for l in rep.layers { write_stdout_line("  - ${l.id} (${l.source})") }
+            }
+            if !rep.manifest.vars.is_empty() {
+                write_stdout_line("vars:")
+                for v in rep.manifest.vars {
+                    let def = v.default_val ?? ""
+                    write_stdout_line("  - ${v.name} (${v.var_type}, default='$def')")
+                }
+            }
+            write_stdout_line("files (${rep.file_paths.len()}):")
+            for fp in rep.file_paths { write_stdout_line("  $fp") }
+            if !rep.hooks.is_empty() {
+                write_stdout_line("hooks:")
+                for ph in rep.hooks {
+                    let tr = if ph.trusted { "trusted" } else { "untrusted" }
+                    write_stdout_line("  - [${zpkg.manifest.hook_phase_str(ph.hook.phase)}][$tr] ${ph.hook.command}")
+                }
+            }
+        }
+        return 0u8
+    }
+
+    if sub == ids.diff_cmd {
+        let proj_dir = m_opt(m, ids.diff_cmd, "dir") ?? "."
+        let exit_code_flag = m_flag(m, ids.diff_cmd, "exit_code")
+        let opts = zpkg.drift.UpdateOptions {
+            ref_override: m_opt(m, ids.diff_cmd, "ref"),
+            prerelease: m_flag(m, ids.diff_cmd, "prerelease"),
+            vars: m_vars(m, ids.diff_cmd)?,
+            offline,
+            json_mode,
+        }
+        let entries = zpkg.drift.run_diff(proj_dir, m_opt(m, ids.diff_cmd, "id"), opts, cfg)?
+        let has_drift = false
+        for ed in entries {
+            for f in ed.files {
+                if f.status != zpkg.drift.FileStatus.Unchanged {
+                    has_drift = true
+                }
+            }
+        }
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", true)
+                w.field_bool("has_drift", has_drift)
+                w.field_array("entries") { mut w =>
+                    for ed in entries {
+                        write_entry_drift_json(mut w, ed)
+                    }
+                }
+            }
+            write_stdout_line(w.finish())
+        } else {
+            for ed in entries {
+                write_stdout_line("Stack '${ed.id}' (${ed.old_ref} -> ${ed.new_ref}):")
+                for warn in ed.warnings { std.sys.Stdio.eprintln("  warning: $warn") }
+                if ed.files.is_empty() {
+                    write_stdout_line("  up to date")
+                }
+                for f in ed.files {
+                    write_stdout_line("  [${zpkg.drift.file_status_str(f.status)}] ${f.path}")
+                    if !f.unified_diff.is_empty() {
+                        write_stdout_line(f.unified_diff)
+                    }
+                }
+            }
+        }
+        if exit_code_flag && has_drift {
+            return 2u8
+        }
+        return 0u8
+    }
+
+    if sub == ids.update_cmd {
+        let proj_dir = m_opt(m, ids.update_cmd, "dir") ?? "."
+        let conflict_s = m_opt(m, ids.update_cmd, "conflict") ?? "inline"
+        let conflict = zpkg.drift.parse_conflict_mode(conflict_s)?
+        let opts = zpkg.drift.UpdateOptions {
+            ref_override: m_opt(m, ids.update_cmd, "ref"),
+            prerelease: m_flag(m, ids.update_cmd, "prerelease"),
+            vars: m_vars(m, ids.update_cmd)?,
+            conflict,
+            force: m_flag(m, ids.update_cmd, "force"),
+            dry_run: m_flag(m, ids.update_cmd, "dry_run"),
+            trust: m_flag(m, ids.update_cmd, "trust"),
+            no_hooks: m_flag(m, ids.update_cmd, "no_hooks"),
+            yes: m_flag(m, ids.update_cmd, "yes"),
+            offline,
+            json_mode,
+        }
+        let rep = zpkg.drift.run_update(proj_dir, m_opt(m, ids.update_cmd, "id"), opts, cfg)?
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", !rep.has_conflicts)
+                w.field_bool("has_conflicts", rep.has_conflicts)
+                w.field_bool("dry_run", rep.dry_run)
+                w.field_array("entries") { mut w =>
+                    for ed in rep.entries {
+                        write_entry_drift_json(mut w, ed)
+                    }
+                }
+            }
+            write_stdout_line(w.finish())
+        } else {
+            for ed in rep.entries {
+                write_stdout_line("Updated '${ed.id}' (${ed.old_ref} -> ${ed.new_ref}):")
+                for warn in ed.warnings { std.sys.Stdio.eprintln("  warning: $warn") }
+                for f in ed.files {
+                    write_stdout_line("  [${zpkg.drift.file_status_str(f.status)}] ${f.path}")
+                }
+            }
+            if rep.has_conflicts {
+                std.sys.Stdio.eprintln("Update finished with unresolved conflicts.")
+            }
+        }
+        if rep.has_conflicts {
+            return 3u8
+        }
+        return 0u8
+    }
+
+    if sub == ids.tap_cmd {
+        let tap_sub = cli.chosen(m, ids.tap_cmd)
+        if tap_sub == ids.tap_add_cmd {
+            let name = m_opt(m, ids.tap_add_cmd, "name") ?? ""
+            let src = m_opt(m, ids.tap_add_cmd, "source") ?? ""
+            let trusted = m_flag(m, ids.tap_add_cmd, "trusted")
+            zpkg.tap.tap_add(mut cfg, name, src, trusted, offline)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_str("name", name)
+                    w.field_str("source", src)
+                    w.field_bool("trusted", trusted)
+                }
+                write_stdout_line(w.finish())
+            } else {
+                write_stdout_line("Added tap '$name' -> $src")
+            }
+            return 0u8
+        }
+        if tap_sub == ids.tap_list_cmd {
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_array("taps") { mut w =>
+                        for t in cfg.taps {
+                            w.object { mut w =>
+                                w.field_str("name", t.name)
+                                w.field_str("source", t.source)
+                                w.field_bool("trusted", t.trusted)
+                            }
+                        }
+                    }
+                }
+                write_stdout_line(w.finish())
+            } else if cfg.taps.is_empty() {
+                write_stdout_line("No taps registered.")
+            } else {
+                for t in cfg.taps {
+                    let tr = if t.trusted { " [trusted]" } else { "" }
+                    write_stdout_line("${t.name} -> ${t.source}$tr")
+                }
+            }
+            return 0u8
+        }
+        if tap_sub == ids.tap_update_cmd {
+            let updated = zpkg.tap.tap_update(cfg, m_opt(m, ids.tap_update_cmd, "name"), offline)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_array("updated") { mut w =>
+                        for u in updated { w.str(u) }
+                    }
+                }
+                write_stdout_line(w.finish())
+            } else {
+                write_stdout_line("Updated ${updated.len()} tap(s).")
+            }
+            return 0u8
+        }
+        if tap_sub == ids.tap_remove_cmd {
+            let name = m_opt(m, ids.tap_remove_cmd, "name") ?? ""
+            zpkg.tap.tap_remove(mut cfg, name)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_str("removed", name)
+                }
+                write_stdout_line(w.finish())
+            } else {
+                write_stdout_line("Removed tap '$name'.")
+            }
+            return 0u8
+        }
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "missing tap subcommand (expected add, list, update, or remove)" }
+    }
+
+    if sub == ids.cache_cmd {
+        let csub = cli.chosen(m, ids.cache_cmd)
+        if csub == ids.cache_list_cmd {
+            let items = zpkg.source.list_cache(cfg)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_array("entries") { mut w =>
+                        for it in items {
+                            w.object { mut w =>
+                                w.field_str("kind", it.kind)
+                                w.field_str("name", it.name)
+                                w.field_str("path", it.path)
+                                w.field_u64("bytes", it.bytes)
+                            }
+                        }
+                    }
+                }
+                write_stdout_line(w.finish())
+            } else if items.is_empty() {
+                write_stdout_line("Cache is empty.")
+            } else {
+                for it in items {
+                    write_stdout_line("[${it.kind}] ${it.name} (${it.bytes} bytes)")
+                }
+            }
+            return 0u8
+        }
+        if csub == ids.cache_clean_cmd {
+            let all = m_flag(m, ids.cache_clean_cmd, "all")
+            let snaps = all || m_flag(m, ids.cache_clean_cmd, "snapshots")
+            let repos = all || m_flag(m, ids.cache_clean_cmd, "repos") || !snaps
+            let force = m_flag(m, ids.cache_clean_cmd, "force")
+            let cwd = m_opt(m, ids.cache_clean_cmd, "dir") ?? "."
+            if snaps && !json_mode {
+                std.sys.Stdio.eprintln("warning: pruning base snapshots removes 3-way merge baselines for local-directory projects (active ./zpkg.json snapshots spared unless --force)")
+            }
+            let (rr, rs) = zpkg.source.clean_cache(cfg, repos, snaps, force, cwd)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_u64("removed_repos", rr)
+                    w.field_u64("removed_snapshots", rs)
+                }
+                write_stdout_line(w.finish())
+            } else {
+                write_stdout_line("Cleaned cache: $rr repo(s), $rs snapshot(s) removed.")
+            }
+            return 0u8
+        }
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "missing cache subcommand (expected list or clean)" }
+    }
+
+    // No subcommand: show root help
+    let (help_spec, _) = build_spec()
+    write_stdout_line(cli.help(help_spec, cli.ROOT_CMD, cli.HelpLevel.Long))
+    0u8
+}
+
+priv fn args_has_json(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let raw_json = args_has_json(args)
+    let (spec, ids) = build_spec()
+    let matched = cli.matches(move spec, args) catch {
+        u => {
+            match u.kind {
+                .Help { .. } | .Version | .Completion { .. } => {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(u.message).view_of())
+                    return 0u8
+                }
+                .Error { .. } => {
+                    emit_error(raw_json, "usage_error", u.message)
+                    return 1u8
+                }
+            }
+        }
+    }
+    let json_mode = m_flag(matched, cli.ROOT_CMD, "json") || raw_json
+    let offline = m_flag(matched, cli.ROOT_CMD, "offline")
+    let home_opt = m_opt(matched, cli.ROOT_CMD, "home")
+
+    dispatch_matched(matched, ids, json_mode, offline, home_opt) catch {
+        e => {
+            emit_error(json_mode, e.code(), e.message())
+            1u8
+        }
+    }
+}

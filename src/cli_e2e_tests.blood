@@ -1,0 +1,164 @@
+namespace zpkg.cli_args
+
+priv fn write_e2e(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(p) {
+        std.sys.Fs.make_dir_all(p)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn run_captured(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli(args)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
+test "cli parses global flags before or after subcommand and rejects unknown subcommand" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_flags_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+
+        // --help exits 0
+        let (hc, hout, _) = run_captured(["--help"])?
+        assert hc == 0u8
+        assert hout.contains("zpkg")
+        assert hout.contains("new")
+        assert hout.contains("update")
+
+        // --version exits 0
+        let (vc, vout, _) = run_captured(["--version"])?
+        assert vc == 0u8
+        assert vout.contains("0.1.0")
+
+        // Global flags BEFORE subcommand
+        let (c1, o1, _) = run_captured(["--json", "--home", home.clone(), "tap", "list"])?
+        assert c1 == 0u8
+        let j1 = std.json.Value.parse(o1)?
+        let .Some(ok1) = j1.get_view("ok") else { assert false; return }
+        assert ok1.as_bool() == .Some(true)
+
+        // Global flags AFTER subcommand
+        let (c2, o2, _) = run_captured(["tap", "list", "--home", home.clone(), "--json"])?
+        assert c2 == 0u8
+        let j2 = std.json.Value.parse(o2)?
+        let .Some(ok2) = j2.get_view("ok") else { assert false; return }
+        assert ok2.as_bool() == .Some(true)
+
+        // Unknown subcommand exits 1 (and emits JSON error with --json)
+        let (c3, o3, _) = run_captured(["--json", "nonexistent-cmd"])?
+        assert c3 == 1u8
+        let j3 = std.json.Value.parse(o3)?
+        let .Some(ok3) = j3.get_view("ok") else { assert false; return }
+        assert ok3.as_bool() == .Some(false)
+    }
+}
+
+test "e2e lifecycle: init-stack, tap, list, show, new, edit, upstream tag, diff --exit-code, update, apply, cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+
+        // 1. Create a tap git repo containing a starter stack using init-stack
+        let tap_repo = tmp.join("my_tap")?
+        let stack_dir = std.path.join(std.path.join(tap_repo, "stacks"), "starter")
+        let (c_init, o_init, _) = run_captured(["init-stack", "starter", "--dir", stack_dir.clone(), "--json"])?
+        assert c_init == 0u8
+        assert std.json.Value.parse(o_init)?.get_view("ok").is_some()
+
+        // Customize stack files & make it a git repo tagged v0.1.0
+        write_e2e(std.path.join(stack_dir, "template/app.txt"), "top: {{ project_name }}\nmid1\nmid2\nmid3\nbottom: v1\n")?
+        write_e2e(std.path.join(tap_repo, "catalog.toml"), """
+name = "demo-tap"
+description = "Demo tap"
+[[stacks]]
+name = "starter"
+kind = "project"
+description = "Starter stack"
+categories = ["blood"]
+source = "./stacks/starter"
+""")?
+        let _ = zpkg.source.git_run(["init", "-b", "main"], tap_repo)?
+        let _ = zpkg.source.git_run(["config", "user.email", "t@zpkg"], tap_repo)?
+        let _ = zpkg.source.git_run(["config", "user.name", "t"], tap_repo)?
+        let _ = zpkg.source.git_run(["add", "-A"], tap_repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "v0.1.0"], tap_repo)?
+        let _ = zpkg.source.git_run(["tag", "v0.1.0"], tap_repo)?
+
+        // 2. Register tap
+        let (c_ta, _, _) = run_captured(["--home", home.clone(), "tap", "add", "demo", "git+file://$tap_repo"])?
+        assert c_ta == 0u8
+
+        // 3. List stacks (--json)
+        let (c_ls, o_ls, _) = run_captured(["--home", home.clone(), "--json", "list", "--query", "start"])?
+        assert c_ls == 0u8
+        assert o_ls.contains("starter")
+        let _ = std.json.Value.parse(o_ls)?
+
+        // 4. Show stack (--json)
+        let (c_sh, o_sh, _) = run_captured(["--home", home.clone(), "--json", "show", "demo/starter"])?
+        assert c_sh == 0u8
+        assert o_sh.contains("app.txt")
+        let _ = std.json.Value.parse(o_sh)?
+
+        // 5. Scaffold new project pinned to v0.1.0
+        let proj = tmp.join("my_proj")?
+        let (c_new, o_new, _) = run_captured([
+            "--home", home.clone(), "--json", "new", "demo/starter#v0.1.0", proj.clone(),
+            "--var", "project_name=alpha", "--yes",
+        ])?
+        assert c_new == 0u8
+        let _ = std.json.Value.parse(o_new)?
+
+        // 6. Local user edits line 1; upstream updates line 5 & tags v0.2.0
+        write_e2e(std.path.join(proj, "app.txt"), "top: LOCAL_EDIT\nmid1\nmid2\nmid3\nbottom: v1\n")?
+        write_e2e(std.path.join(stack_dir, "template/app.txt"), "top: {{ project_name }}\nmid1\nmid2\nmid3\nbottom: v2\n")?
+        let _ = zpkg.source.git_run(["add", "-A"], tap_repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "v0.2.0"], tap_repo)?
+        let _ = zpkg.source.git_run(["tag", "v0.2.0"], tap_repo)?
+
+        // 7. diff --exit-code returns exit code 2 (drift detected)
+        let (c_diff, o_diff, _) = run_captured(["--home", home.clone(), "--json", "diff", "--dir", proj.clone(), "--exit-code"])?
+        assert c_diff == 2u8
+        let _ = std.json.Value.parse(o_diff)?
+
+        // 8. update merges cleanly -> exit 0
+        let (c_upd, o_upd, _) = run_captured(["--home", home.clone(), "--json", "update", "--dir", proj.clone(), "--yes"])?
+        assert c_upd == 0u8
+        let _ = std.json.Value.parse(o_upd)?
+        let merged = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "app.txt"))?)?
+        assert merged.contains("LOCAL_EDIT")
+        assert merged.contains("bottom: v2")
+
+        // 9. Conflict update returns exit code 3
+        write_e2e(std.path.join(proj, "app.txt"), "top: LOCAL_EDIT\nmid1\nmid2\nmid3\nbottom: LOCAL_CONFLICT\n")?
+        write_e2e(std.path.join(stack_dir, "template/app.txt"), "top: {{ project_name }}\nmid1\nmid2\nmid3\nbottom: UPSTREAM_CONFLICT\n")?
+        let _ = zpkg.source.git_run(["add", "-A"], tap_repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "v0.3.0"], tap_repo)?
+        let _ = zpkg.source.git_run(["tag", "v0.3.0"], tap_repo)?
+
+        let (c_conf, o_conf, _) = run_captured(["--home", home.clone(), "--json", "update", "--dir", proj.clone(), "--yes"])?
+        assert c_conf == 3u8
+        let _ = std.json.Value.parse(o_conf)?
+
+        // 10. Apply a standalone brick
+        let brick = tmp.join("ci_brick")?
+        write_e2e(std.path.join(brick, "stack.toml"), "name = \"ci\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        write_e2e(std.path.join(brick, "template/ci.yml"), "name: ci\n")?
+        let (c_ap, _, _) = run_captured(["--home", home.clone(), "apply", brick, "--dir", proj.clone(), "--yes"])?
+        assert c_ap == 0u8
+        assert std.sys.Fs.exists(std.path.join(proj, "ci.yml"))?
+
+        // 11. Cache list & clean (--json)
+        let (c_cl, o_cl, _) = run_captured(["--home", home.clone(), "--json", "cache", "list"])?
+        assert c_cl == 0u8
+        let _ = std.json.Value.parse(o_cl)?
+        let (c_cc, o_cc, _) = run_captured(["--home", home.clone(), "--json", "cache", "clean"])?
+        assert c_cc == 0u8
+        let _ = std.json.Value.parse(o_cc)?
+    }
+}

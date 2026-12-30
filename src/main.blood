@@ -1,5 +1,7 @@
 namespace zpkg
 
 pub fn main() -> u8 {
-    0u8
+    provide { std.sys.Host } {
+        zpkg.cli_args.run_cli(std.os.args())
+    }
 }
