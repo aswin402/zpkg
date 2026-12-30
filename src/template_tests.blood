@@ -1,0 +1,96 @@
+namespace zpkg.template
+
+test "interpolates variables and chained casing filters" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("name", "myApp-CLI")
+    vars.insert("spaced", "  hello world  ")
+
+    assert render_str("{{ name | snake }}", vars, "t.txt")? == "my_app_cli"
+    assert render_str("{{ name | kebab }}", vars, "t.txt")? == "my-app-cli"
+    assert render_str("{{ name | pascal }}", vars, "t.txt")? == "MyAppCli"
+    assert render_str("{{ name | camel }}", vars, "t.txt")? == "myAppCli"
+    assert render_str("{{ name | snake | upper }}", vars, "t.txt")? == "MY_APP_CLI"
+    assert render_str("{{ name | lower }}", vars, "t.txt")? == "myapp-cli"
+    assert render_str("{{ spaced | trim }}", vars, "t.txt")? == "hello world"
+    assert render_str(r#"{{ name | replace("-", "_") }}"#, vars, "t.txt")? == "myApp_CLI"
+}
+
+test "evaluates nested if/elif/else with boolean logic and trim markers" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("lang", "blood")
+    vars.insert("use_ci", "true")
+    vars.insert("debug", "false")
+
+    let tpl = """
+header
+{%- if lang == "blood" and (use_ci and not debug) %}
+BLOOD_CI
+{%- elif lang == "rust" or debug %}
+RUST
+{%- else %}
+OTHER
+{%- endif %}
+footer
+"""
+    assert render_str(tpl, vars, "ci.yml")?.trim() == "header\nBLOOD_CI\nfooter"
+
+    // Nested if
+    let nested = "{% if use_ci %}{% if lang != \"go\" %}ok{% endif %}{% endif %}"
+    assert render_str(nested, vars, "n.txt")? == "ok"
+
+    // eval_condition directly
+    assert eval_condition("use_ci and not debug", vars, "stack.toml", 1)? == true
+    assert eval_condition("lang == \"rust\" or debug", vars, "stack.toml", 1)? == false
+}
+
+test "raw block preserves template syntax and github actions expressions" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("name", "demo")
+    let tpl = r#"hi {{ name }} {% raw %}{% if x %}${{ secrets.TOKEN }}{% endif %}{% endraw %}!"#
+    assert render_str(tpl, vars, "wf.yml")? == r#"hi demo {% if x %}${{ secrets.TOKEN }}{% endif %}!"#
+}
+
+test "strict undefined variable reports file and 1-based line" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("ok", "yes")
+    let tpl = "line 1 {{ ok }}\nline 2\nline 3 {{ missing_var }}\n"
+    let res = try render_str(tpl, vars, "README.md")
+    match res {
+        .Err(zpkg.error.ZpkgError.TemplateError { file, line, msg }) => {
+            assert file == "README.md"
+            assert line == 3
+            assert msg.contains("missing_var")
+        }
+        _ => assert false,
+    }
+}
+
+test "unclosed if or raw block fails with TemplateError" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("x", "true")
+    assert (try render_str("{% if x %}hello", vars, "a.txt")).is_err()
+    assert (try render_str("{% raw %}hello", vars, "b.txt")).is_err()
+    assert (try render_str("hello {{ x", vars, "c.txt")).is_err()
+}
+
+test "render_rel_path renders dynamic paths and blocks traversal" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("name", "myApp-CLI")
+    vars.insert("bad_dotdot", "..")
+    vars.insert("bad_abs", "/etc")
+    vars.insert("bad_nested", "a/../..")
+
+    assert render_rel_path("src/{{ name | snake }}/main.blood", vars)? == "src/my_app_cli/main.blood"
+    assert (try render_rel_path("{{ bad_dotdot }}/evil.txt", vars)).is_err()
+    assert (try render_rel_path("{{ bad_abs }}/passwd", vars)).is_err()
+    assert (try render_rel_path("{{ bad_nested }}/x", vars)).is_err()
+    assert (try render_rel_path("/abs/file.txt", vars)).is_err()
+}
+
+test "is_binary_bytes detects NUL bytes and preserves valid UTF-8" {
+    let utf8_text = std.bytes.of_str("Hello — café 🚀\n")
+    assert !is_binary_bytes(utf8_text.view_of())
+
+    let bin: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0x0au8]
+    assert is_binary_bytes(bin.view_of())
+}
