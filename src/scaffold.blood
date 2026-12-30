@@ -1,0 +1,928 @@
+namespace zpkg.scaffold
+
+@derive(std.Eq, std.Show)
+pub struct ScaffoldOptions {
+    pub ref_override: Option<str> = .None,
+    pub subdir_override: Option<str> = .None,
+    pub vars: std.OrderedMap<str, str>,
+    pub manager: Option<str> = .None,
+    pub custom_id: Option<str> = .None,
+    pub force: bool = false,
+    pub trust: bool = false,
+    pub no_hooks: bool = false,
+    pub no_install: bool = false,
+    pub dry_run: bool = false,
+    pub yes: bool = false,
+    pub offline: bool = false,
+    pub json_mode: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileAction {
+    pub path: str,
+    pub action: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CommandAction {
+    pub kind: str,
+    pub name: str,
+    pub command: str,
+    pub origin: str,
+    pub status: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ScaffoldReport {
+    pub target_dir: str,
+    pub stack_id: str,
+    pub stack_version: str,
+    pub dry_run: bool,
+    pub files: Vec<FileAction>,
+    pub commands: Vec<CommandAction>,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ShowReport {
+    pub manifest: zpkg.manifest.StackManifest,
+    pub resolved: zpkg.source.ResolvedSource,
+    pub layers: Vec<zpkg.manifest.AppliedLayer>,
+    pub file_paths: Vec<str>,
+    pub installs: Vec<zpkg.layers.PlannedInstall>,
+    pub hooks: Vec<zpkg.layers.PlannedHook>,
+}
+
+pub fn write_file_bytes(
+    path: str,
+    bytes: [u8],
+    executable: bool,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail zpkg.error.io_err("create parent dir '$parent'", e)
+            }
+        }
+    }
+    if executable {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 493u32) catch {
+            e => fail zpkg.error.io_err("open executable file '$path'", e)
+        }
+        defer std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.write_all(fd, bytes) catch {
+            e => fail zpkg.error.io_err("write executable file '$path'", e)
+        }
+    } else {
+        std.sys.Fs.write_atomic(path, bytes) catch {
+            e => fail zpkg.error.io_err("write file '$path'", e)
+        }
+    }
+}
+
+priv fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(1)
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in_max(mut chunk, 1) catch { _ => 0u64 }
+        if n == 0 {
+            if line.is_empty() {
+                return .None
+            }
+            break
+        }
+        let b = chunk.view_of()[0]
+        if b == 10u8 {
+            break
+        }
+        if b != 13u8 {
+            line.push_byte(b)
+        }
+    }
+    let s = line.to_str() catch { std.Malformed { .. } => "" }
+    .Some(s)
+}
+
+pub fn prompt_var(
+    scope: str,
+    vdef: zpkg.manifest.VarDef,
+    yes: bool,
+    json_mode: bool,
+) -> Option<str> needs { std.sys.Stdio } fails { zpkg.error.ZpkgError } {
+    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
+        return .None
+    }
+    let label = if scope.is_empty() { vdef.prompt.clone() } else { "[$scope] ${vdef.prompt}" }
+    let hint = match vdef.var_type {
+        .Choice => {
+            let opts = std.text.join(vdef.options, "/")
+            if vdef.default_val is .Some(d) { " ($opts) [$d]" } else { " ($opts)" }
+        }
+        .Bool => {
+            if vdef.default_val is .Some(d) { " (true/false) [$d]" } else { " (true/false)" }
+        }
+        .Str => {
+            if vdef.default_val is .Some(d) { " [$d]" } else { "" }
+        }
+    }
+    std.sys.Stdio.eprintln("$label$hint: ")
+    if read_stdin_line() is .Some(raw) {
+        let t = raw.trim()
+        if t.is_empty() {
+            return vdef.default_val.clone()
+        }
+        return .Some(t)
+    }
+    vdef.default_val.clone()
+}
+
+priv fn prompt_confirm_trust(origin: str, cmd: str, yes: bool, json_mode: bool) -> bool needs { std.sys.Stdio } {
+    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
+        return false
+    }
+    std.sys.Stdio.eprintln("Untrusted command from '$origin': $cmd")
+    std.sys.Stdio.eprintln("Allow execution for this run? [y/N]: ")
+    if read_stdin_line() is .Some(ans) {
+        let lower = ans.trim()
+        return lower == "y" || lower == "Y" || lower == "yes" || lower == "YES"
+    }
+    false
+}
+
+priv fn pick_stack_interactive(
+    cfg: zpkg.config.GlobalConfig,
+    yes: bool,
+    json_mode: bool,
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
+    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
+        fail zpkg.error.ZpkgError.InvalidSource {
+            msg: "missing <source> argument (pass a stack source, or run interactively in a TTY)",
+        }
+    }
+    let all = zpkg.tap.list_stacks(cfg, .None, .None, .None, .None)?
+    if all.is_empty() {
+        fail zpkg.error.ZpkgError.TapError {
+            msg: "no stacks in registered taps — run 'zpkg tap add <name> <source>' or pass a local/Git source directly",
+        }
+    }
+    let cur = all
+    while true {
+        std.sys.Stdio.eprintln("Available stacks:")
+        for i in 0..cur.len() {
+            let idx = i + 1
+            let h = cur[i]
+            std.sys.Stdio.eprintln("  $idx) ${h.tap_name}/${h.entry.name} — ${h.entry.description}")
+        }
+        std.sys.Stdio.eprintln("Enter number or fuzzy filter query (blank to cancel): ")
+        let .Some(input) = read_stdin_line() else {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "stack selection cancelled" }
+        }
+        let q = input.trim()
+        if q.is_empty() {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "stack selection cancelled" }
+        }
+        let parsed_num: Option<u64> = try std.num.parse_u64(q)
+        if parsed_num is .Some(num) {
+            if num >= 1 && num <= cur.len() {
+                let picked = cur[num - 1]
+                return "${picked.tap_name}/${picked.entry.name}"
+            }
+        }
+        let filtered = zpkg.tap.list_stacks(cfg, .None, .None, .None, .Some(q.clone()))?
+        if filtered.len() == 1 {
+            return "${filtered[0].tap_name}/${filtered[0].entry.name}"
+        }
+        if filtered.is_empty() {
+            std.sys.Stdio.eprintln("No matches for '$q'. Try again.")
+        } else {
+            cur = filtered
+        }
+    }
+    fail zpkg.error.ZpkgError.InvalidSource { msg: "stack selection cancelled" }
+}
+
+priv fn prompt_missing_vars_for_root(
+    resolved: zpkg.source.ResolvedSource,
+    mut vars: std.OrderedMap<str, str>,
+    yes: bool,
+    json_mode: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
+    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
+        return
+    }
+    let manifest = zpkg.layers.load_stack_manifest(resolved.stack_dir)?
+    for vdef in manifest.vars {
+        if vars.get_cloned(vdef.name).is_none() {
+            if prompt_var("", vdef, yes, json_mode)? is .Some(val) {
+                vars.insert(vdef.name.clone(), move val)
+            }
+        }
+    }
+}
+
+priv fn find_bin_on_path(bin: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return false }
+    let dirs = std.path.split_paths(path_env)
+    for d in dirs {
+        if d.is_empty() { continue }
+        let candidate = std.path.join(d, bin)
+        let st = try std.sys.Fs.stat(candidate)
+        if st is .Ok(s) {
+            if s.kind == std.sys.FileKind.File {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn resolve_install_command(
+    step: zpkg.manifest.InstallStep,
+    manager: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    if !step.candidates.is_empty() {
+        if manager is .Some(want_bin) {
+            for c in step.candidates {
+                if c.bin == want_bin {
+                    return .Some(c.cmd.clone())
+                }
+            }
+            fail zpkg.error.ZpkgError.InvalidSource {
+                msg: "requested package manager '$want_bin' is not declared in install step '${step.name}'",
+            }
+        }
+        for c in step.candidates {
+            if find_bin_on_path(c.bin) {
+                return .Some(c.cmd.clone())
+            }
+        }
+        return .None
+    }
+    if step.command.is_empty() {
+        return .None
+    }
+    .Some(step.command.clone())
+}
+
+pub fn run_shell_command(
+    cmd: str,
+    cwd: str,
+    env_vars: std.OrderedMap<str, str>,
+    meta: (str, str, str),
+) -> str needs { std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let phase = meta.0
+    let stack_name = meta.1
+    let stack_version = meta.2
+
+    let overrides = std.OrderedMap.new<str, str>()
+    overrides.insert("ZPKG_TARGET_DIR", cwd.clone())
+    overrides.insert("ZPKG_PHASE", phase.clone())
+    overrides.insert("ZPKG_STACK_NAME", stack_name.clone())
+    overrides.insert("ZPKG_STACK_VERSION", stack_version.clone())
+    env_vars.for_each { k, v =>
+        let sn = zpkg.template.apply_filter(k, "snake", [], "<env>", 0) catch { _ => k.clone() }
+        let up = zpkg.template.apply_filter(sn, "upper", [], "<env>", 0) catch { _ => sn }
+        overrides.insert("ZPKG_VAR_$up", v.clone())
+    }
+
+    let env_list: Vec<str> = []
+    let inherited = std.sys.Env.vars_bytes()
+    for entry in inherited {
+        let k_res = try entry.key.to_str()
+        let v_res = try entry.value.to_str()
+        match (k_res, v_res) {
+            (.Ok(ks), .Ok(vs)) => {
+                if !ks.is_empty() && overrides.get_cloned(ks).is_none() {
+                    env_list.push("$ks=$vs")
+                }
+            }
+            _ => {}
+        }
+    }
+    overrides.for_each { k, v =>
+        env_list.push("$k=$v")
+    }
+
+    let c = std.sys.Command {
+        program: "sh",
+        args: ["-c", cmd.clone()],
+        cwd: cwd.clone(),
+        env: .Some(env_list),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+    let out = std.sys.Process.run(c) catch {
+        std.sys.IoError { .. } => fail zpkg.error.ZpkgError.HookFailed {
+            name: cmd.clone(),
+            code: 127u8,
+            stderr: "failed to spawn 'sh'",
+        },
+        std.sys.Nonzero { output } => {
+            let code = match output.status {
+                .Code { code } => code,
+                _ => 1u8,
+            }
+            let err_s = output.stderr.trim()
+            let msg = if err_s.is_empty() { output.stdout.trim() } else { err_s }
+            fail zpkg.error.ZpkgError.HookFailed { name: cmd.clone(), code, stderr: msg }
+        },
+    }
+    out.stdout
+}
+
+pub fn execute_hooks_for_phase(
+    hooks: Vec<zpkg.layers.PlannedHook>,
+    phase: zpkg.manifest.HookPhase,
+    target_dir: str,
+    dry_run: bool,
+    trust_flag: bool,
+    no_hooks: bool,
+    yes: bool,
+    json_mode: bool,
+    mut actions: Vec<CommandAction>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let phase_s = zpkg.manifest.hook_phase_str(phase)
+    for ph in hooks {
+        if ph.hook.phase != phase {
+            continue
+        }
+        if no_hooks {
+            actions.push(CommandAction {
+                kind: "hook:$phase_s",
+                name: ph.hook.name.clone(),
+                command: ph.hook.command.clone(),
+                origin: ph.origin_source.clone(),
+                status: "skipped_flag",
+            })
+            continue
+        }
+        let is_trusted = ph.trusted || trust_flag
+        if dry_run {
+            let st = if is_trusted { "planned" } else { "planned_untrusted" }
+            actions.push(CommandAction {
+                kind: "hook:$phase_s",
+                name: ph.hook.name.clone(),
+                command: ph.hook.command.clone(),
+                origin: ph.origin_source.clone(),
+                status: st,
+            })
+            continue
+        }
+        let allowed = is_trusted || prompt_confirm_trust(ph.origin_source, ph.hook.command, yes, json_mode)
+        if !allowed {
+            warnings.push("skipped untrusted hook '${ph.hook.name}' from '${ph.origin_source}' (re-run with --trust): ${ph.hook.command}")
+            actions.push(CommandAction {
+                kind: "hook:$phase_s",
+                name: ph.hook.name.clone(),
+                command: ph.hook.command.clone(),
+                origin: ph.origin_source.clone(),
+                status: "skipped_untrusted",
+            })
+            continue
+        }
+        let _ = run_shell_command(
+            ph.hook.command,
+            target_dir,
+            ph.env_vars,
+            (phase_s.clone(), ph.stack_name.clone(), ph.stack_version.clone()),
+        )?
+        actions.push(CommandAction {
+            kind: "hook:$phase_s",
+            name: ph.hook.name.clone(),
+            command: ph.hook.command.clone(),
+            origin: ph.origin_source.clone(),
+            status: "ran",
+        })
+    }
+}
+
+priv fn execute_installs(
+    installs: Vec<zpkg.layers.PlannedInstall>,
+    target_dir: str,
+    opts: ScaffoldOptions,
+    mut actions: Vec<CommandAction>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    for pi in installs {
+        if opts.no_install {
+            actions.push(CommandAction {
+                kind: "install",
+                name: pi.step.name.clone(),
+                command: pi.step.command.clone(),
+                origin: pi.origin_source.clone(),
+                status: "skipped_flag",
+            })
+            continue
+        }
+        if !pi.step.when_file.is_empty() && !opts.dry_run {
+            let check_p = std.path.join(target_dir, pi.step.when_file)
+            let has_f = std.sys.Fs.exists(check_p) catch { _ => false }
+            if !has_f {
+                actions.push(CommandAction {
+                    kind: "install",
+                    name: pi.step.name.clone(),
+                    command: pi.step.command.clone(),
+                    origin: pi.origin_source.clone(),
+                    status: "skipped_condition",
+                })
+                continue
+            }
+        }
+        let cmd_opt = resolve_install_command(pi.step, opts.manager)?
+        let .Some(cmd_str) = cmd_opt else {
+            warnings.push("skipped install '${pi.step.name}': no matching package manager binary found on PATH")
+            actions.push(CommandAction {
+                kind: "install",
+                name: pi.step.name.clone(),
+                command: "",
+                origin: pi.origin_source.clone(),
+                status: "skipped_condition",
+            })
+            continue
+        }
+        let is_trusted = pi.trusted || opts.trust
+        if opts.dry_run {
+            actions.push(CommandAction {
+                kind: "install",
+                name: pi.step.name.clone(),
+                command: cmd_str,
+                origin: pi.origin_source.clone(),
+                status: if is_trusted { "planned" } else { "planned_untrusted" },
+            })
+            continue
+        }
+        let allowed = is_trusted || prompt_confirm_trust(pi.origin_source, cmd_str, opts.yes, opts.json_mode)
+        if !allowed {
+            warnings.push("skipped untrusted install '${pi.step.name}' from '${pi.origin_source}' (re-run with --trust): $cmd_str")
+            actions.push(CommandAction {
+                kind: "install",
+                name: pi.step.name.clone(),
+                command: cmd_str,
+                origin: pi.origin_source.clone(),
+                status: "skipped_untrusted",
+            })
+            continue
+        }
+        let _ = run_shell_command(
+            cmd_str,
+            target_dir,
+            pi.env_vars,
+            ("install", pi.stack_name.clone(), pi.stack_version.clone()),
+        )?
+        actions.push(CommandAction {
+            kind: "install",
+            name: pi.step.name.clone(),
+            command: cmd_str,
+            origin: pi.origin_source.clone(),
+            status: "ran",
+        })
+    }
+}
+
+priv fn infer_project_name(target_dir: str, answers: std.OrderedMap<str, str>, fallback: str) -> str {
+    if answers.get_cloned("project_name") is .Some(n) {
+        if !n.trim().is_empty() {
+            return n
+        }
+    }
+    let clean = std.path.normalize(target_dir)
+    let parts = clean.split("/")
+    if !parts.is_empty() {
+        let last = parts[parts.len() - 1].clone()
+        if !last.is_empty() && last != "." {
+            return last
+        }
+    }
+    fallback.clone()
+}
+
+pub fn run_new(
+    raw_source: Option<str>,
+    target_dir_opt: Option<str>,
+    opts: ScaffoldOptions,
+    cfg: zpkg.config.GlobalConfig,
+) -> ScaffoldReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let src_str = match raw_source {
+        .Some(s) => s.clone(),
+        .None => pick_stack_interactive(cfg, opts.yes, opts.json_mode)?,
+    }
+    let home_env = std.sys.Env.var("HOME")
+    let spec = zpkg.source_parse.parse_source(src_str, opts.ref_override, opts.subdir_override, home_env)?
+    let resolved = zpkg.source.resolve_source(spec, cfg, opts.offline)?
+
+    let vars_in = opts.vars.clone()
+    prompt_missing_vars_for_root(resolved, mut vars_in, opts.yes, opts.json_mode)?
+    let composed = zpkg.layers.compose_stack(resolved, vars_in, { _, _ => .None }, cfg, opts.offline)?
+
+    let target_dir = match target_dir_opt {
+        .Some(d) => d.clone(),
+        .None => {
+            if composed.root_answers.get_cloned("project_name") is .Some(pn) {
+                if !pn.trim().is_empty() {
+                    pn
+                } else {
+                    fail zpkg.error.ZpkgError.InvalidSource { msg: "missing [target-dir] argument" }
+                }
+            } else {
+                fail zpkg.error.ZpkgError.InvalidSource { msg: "missing [target-dir] argument" }
+            }
+        }
+    }
+
+    let dir_existed = std.sys.Fs.exists(target_dir) catch { _ => false }
+    if dir_existed && !opts.force {
+        let entries = std.sys.Fs.list(target_dir) catch { _ => [] }
+        if !entries.is_empty() {
+            fail zpkg.error.ZpkgError.ConflictRefused { paths: [target_dir.clone()] }
+        }
+    }
+
+    let file_actions: Vec<FileAction> = []
+    let cmd_actions: Vec<CommandAction> = []
+    let warnings: Vec<str> = []
+
+    if opts.dry_run {
+        composed.files.for_each { path, _ =>
+            file_actions.push(FileAction { path: path.clone(), action: "create" })
+        }
+        execute_hooks_for_phase(composed.hooks, .PreCreate, target_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        execute_installs(composed.installs, target_dir, opts, mut cmd_actions, mut warnings)?
+        execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        return ScaffoldReport {
+            target_dir,
+            stack_id: composed.root_manifest.name.clone(),
+            stack_version: composed.root_manifest.version.clone(),
+            dry_run: true,
+            files: file_actions,
+            commands: cmd_actions,
+            warnings,
+        }
+    }
+
+    std.sys.Fs.make_dir_all(target_dir) catch {
+        e => fail zpkg.error.io_err("create target directory '$target_dir'", e)
+    }
+
+    // Run pre_create hooks; clean up empty newly created dir on failure
+    execute_hooks_for_phase(composed.hooks, .PreCreate, target_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings) catch {
+        e => {
+            if !dir_existed {
+                let entries = std.sys.Fs.list(target_dir) catch { _ => [] }
+                if entries.is_empty() {
+                    let _ = try std.sys.Fs.remove_tree(target_dir)
+                }
+            }
+            fail e
+        }
+    }
+
+    let tracked_files = std.OrderedMap.new<str, zpkg.manifest.TrackedFile>()
+    let snap_files = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
+    let file_keys: Vec<str> = []
+    composed.files.for_each { k, _ => file_keys.push(k.clone()) }
+    for rel in file_keys {
+        let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
+        let dest = std.path.join(target_dir, rel)
+        write_file_bytes(dest, vf.bytes.view_of(), vf.executable)?
+        file_actions.push(FileAction { path: rel.clone(), action: "create" })
+        let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
+        tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.Replace })
+        snap_files.insert(rel.clone(), zpkg.source.SnapshotFile {
+            bytes: vf.bytes.clone(),
+            is_binary: vf.is_binary,
+            executable: vf.executable,
+            mode: zpkg.manifest.MergeMode.Replace,
+        })
+    }
+
+    let base_snapshot = zpkg.source.save_snapshot(cfg, snap_files)?
+    let stack_id = if opts.custom_id is .Some(cid) { cid.clone() } else { composed.root_manifest.name.clone() }
+    let proj_name = infer_project_name(target_dir, composed.root_answers, stack_id)
+    let lock = zpkg.manifest.ProjectLock {
+        schema_version: 1u64,
+        project_name: proj_name,
+        applied: [
+            zpkg.manifest.AppliedEntry {
+                id: stack_id.clone(),
+                kind: composed.root_manifest.kind,
+                source: composed.root_resolved.canonical_source.clone(),
+                tap: composed.root_resolved.tap_name.clone(),
+                ref_name: composed.root_resolved.ref_name.clone(),
+                rev: composed.root_resolved.rev.clone(),
+                subdir: composed.root_resolved.subdir.clone(),
+                stack_version: composed.root_manifest.version.clone(),
+                base_snapshot,
+                answers: composed.root_answers.clone(),
+                layers: composed.layers.clone(),
+                files: move tracked_files,
+            },
+        ],
+    }
+    let lock_json = zpkg.manifest.encode_project_lock(lock)
+    write_file_bytes(std.path.join(target_dir, "zpkg.json"), std.bytes.of_str(lock_json).view_of(), false)?
+
+    execute_installs(composed.installs, target_dir, opts, mut cmd_actions, mut warnings)?
+    execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+
+    ScaffoldReport {
+        target_dir,
+        stack_id,
+        stack_version: composed.root_manifest.version.clone(),
+        dry_run: false,
+        files: file_actions,
+        commands: cmd_actions,
+        warnings,
+    }
+}
+
+pub fn run_apply(
+    raw_source: str,
+    project_dir: str,
+    opts: ScaffoldOptions,
+    cfg: zpkg.config.GlobalConfig,
+) -> ScaffoldReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let dir_exists = std.sys.Fs.exists(project_dir) catch { _ => false }
+    if !dir_exists {
+        fail zpkg.error.ZpkgError.Io { msg: "target project directory '$project_dir' does not exist" }
+    }
+    let home_env = std.sys.Env.var("HOME")
+    let spec = zpkg.source_parse.parse_source(raw_source, opts.ref_override, opts.subdir_override, home_env)?
+    let resolved = zpkg.source.resolve_source(spec, cfg, opts.offline)?
+
+    let vars_in = opts.vars.clone()
+    prompt_missing_vars_for_root(resolved, mut vars_in, opts.yes, opts.json_mode)?
+    let composed = zpkg.layers.compose_stack(resolved, vars_in, { _, _ => .None }, cfg, opts.offline)?
+
+    let stack_id = if opts.custom_id is .Some(cid) { cid.clone() } else { composed.root_manifest.name.clone() }
+    let lock_path = std.path.join(project_dir, "zpkg.json")
+    let lock = if (std.sys.Fs.exists(lock_path) catch { _ => false }) {
+        let raw_l = std.sys.Fs.read(lock_path) catch { e => fail zpkg.error.io_err("read zpkg.json", e) }
+        let txt_l = std.text.from_utf8(raw_l) catch {
+            std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: lock_path, msg: "zpkg.json is not valid UTF-8" }
+        }
+        zpkg.manifest.parse_project_lock(txt_l, lock_path)?
+    } else {
+        let pname = infer_project_name(project_dir, composed.root_answers, "project")
+        zpkg.manifest.ProjectLock { schema_version: 1u64, project_name: pname, applied: [] }
+    }
+
+    for existing in lock.applied {
+        if existing.id == stack_id {
+            fail zpkg.error.ZpkgError.InvalidSource {
+                msg: "stack/layer '$stack_id' is already applied (run 'zpkg update $stack_id' or pass --id <custom-id>)",
+            }
+        }
+    }
+
+    // Check overwrite conflicts on replace-mode existing files before mutating disk
+    let file_keys: Vec<str> = []
+    composed.files.for_each { k, _ => file_keys.push(k.clone()) }
+    let refused: Vec<str> = []
+    for rel in file_keys {
+        let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
+        let dest = std.path.join(project_dir, rel)
+        let exists = std.sys.Fs.exists(dest) catch { _ => false }
+        if exists && vf.merge == zpkg.manifest.MergeMode.Replace && !opts.force {
+            refused.push(rel.clone())
+        }
+    }
+    if !refused.is_empty() {
+        fail zpkg.error.ZpkgError.ConflictRefused { paths: refused }
+    }
+
+    let file_actions: Vec<FileAction> = []
+    let cmd_actions: Vec<CommandAction> = []
+    let warnings: Vec<str> = []
+
+    if opts.dry_run {
+        for rel in file_keys {
+            let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
+            let dest = std.path.join(project_dir, rel)
+            let exists = std.sys.Fs.exists(dest) catch { _ => false }
+            let act = if !exists {
+                "create"
+            } else {
+                match vf.merge {
+                    .Replace => "overwrite",
+                    .Append => "append",
+                    .JsonMerge => "json_merge",
+                    .SkipIfExists => "skip",
+                }
+            }
+            file_actions.push(FileAction { path: rel.clone(), action: act })
+        }
+        execute_hooks_for_phase(composed.hooks, .PreApply, project_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        execute_installs(composed.installs, project_dir, opts, mut cmd_actions, mut warnings)?
+        execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        return ScaffoldReport {
+            target_dir: project_dir.clone(),
+            stack_id,
+            stack_version: composed.root_manifest.version.clone(),
+            dry_run: true,
+            files: file_actions,
+            commands: cmd_actions,
+            warnings,
+        }
+    }
+
+    execute_hooks_for_phase(composed.hooks, .PreApply, project_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+
+    let tracked_files = std.OrderedMap.new<str, zpkg.manifest.TrackedFile>()
+    let snap_files = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
+    for rel in file_keys {
+        let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
+        let dest = std.path.join(project_dir, rel)
+        let exists = std.sys.Fs.exists(dest) catch { _ => false }
+        if !exists {
+            write_file_bytes(dest, vf.bytes.view_of(), vf.executable)?
+            file_actions.push(FileAction { path: rel.clone(), action: "create" })
+            let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
+            tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.Replace })
+            snap_files.insert(rel.clone(), zpkg.source.SnapshotFile {
+                bytes: vf.bytes.clone(),
+                is_binary: vf.is_binary,
+                executable: vf.executable,
+                mode: zpkg.manifest.MergeMode.Replace,
+            })
+            continue
+        }
+        match vf.merge {
+            .SkipIfExists => {
+                // Intentionally NOT added to tracked_files or snap_files
+                file_actions.push(FileAction { path: rel.clone(), action: "skip" })
+            }
+            .Replace => {
+                write_file_bytes(dest, vf.bytes.view_of(), vf.executable)?
+                file_actions.push(FileAction { path: rel.clone(), action: "overwrite" })
+                let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
+                tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.Replace })
+                snap_files.insert(rel.clone(), zpkg.source.SnapshotFile {
+                    bytes: vf.bytes.clone(),
+                    is_binary: vf.is_binary,
+                    executable: vf.executable,
+                    mode: zpkg.manifest.MergeMode.Replace,
+                })
+            }
+            .Append => {
+                let disk_raw = std.sys.Fs.read(dest) catch { e => fail zpkg.error.io_err("read '$dest'", e) }
+                let disk_s = std.text.from_utf8(disk_raw) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "cannot append to non-UTF8 file" }
+                }
+                let frag_s = std.text.from_utf8(vf.bytes) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "append fragment is not valid UTF-8" }
+                }
+                let combined = zpkg.layers.append_text(disk_s, frag_s)
+                write_file_bytes(dest, std.bytes.of_str(combined).view_of(), vf.executable)?
+                file_actions.push(FileAction { path: rel.clone(), action: "append" })
+                let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
+                tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.Append })
+                snap_files.insert(rel.clone(), zpkg.source.SnapshotFile {
+                    bytes: vf.bytes.clone(),
+                    is_binary: false,
+                    executable: vf.executable,
+                    mode: zpkg.manifest.MergeMode.Append,
+                })
+            }
+            .JsonMerge => {
+                let disk_raw = std.sys.Fs.read(dest) catch { e => fail zpkg.error.io_err("read '$dest'", e) }
+                let disk_s = std.text.from_utf8(disk_raw) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "existing JSON file is not valid UTF-8" }
+                }
+                let frag_s = std.text.from_utf8(vf.bytes) catch {
+                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "JSON overlay fragment is not valid UTF-8" }
+                }
+                let disk_v = std.json.Value.parse(disk_s) catch {
+                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "invalid JSON on disk: $e" }
+                }
+                let frag_v = std.json.Value.parse(frag_s) catch {
+                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid JSON in overlay: $e" }
+                }
+                let merged = zpkg.layers.deep_json_merge(disk_v, frag_v)
+                let compact = merged.encode()
+                let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+                write_file_bytes(dest, std.bytes.of_str("$pretty\n").view_of(), vf.executable)?
+                file_actions.push(FileAction { path: rel.clone(), action: "json_merge" })
+                let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
+                tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.JsonMerge })
+                snap_files.insert(rel.clone(), zpkg.source.SnapshotFile {
+                    bytes: vf.bytes.clone(),
+                    is_binary: false,
+                    executable: vf.executable,
+                    mode: zpkg.manifest.MergeMode.JsonMerge,
+                })
+            }
+        }
+    }
+
+    let base_snapshot = zpkg.source.save_snapshot(cfg, snap_files)?
+    lock.applied.push(zpkg.manifest.AppliedEntry {
+        id: stack_id.clone(),
+        kind: composed.root_manifest.kind,
+        source: composed.root_resolved.canonical_source.clone(),
+        tap: composed.root_resolved.tap_name.clone(),
+        ref_name: composed.root_resolved.ref_name.clone(),
+        rev: composed.root_resolved.rev.clone(),
+        subdir: composed.root_resolved.subdir.clone(),
+        stack_version: composed.root_manifest.version.clone(),
+        base_snapshot,
+        answers: composed.root_answers.clone(),
+        layers: composed.layers.clone(),
+        files: move tracked_files,
+    })
+    let lock_json = zpkg.manifest.encode_project_lock(lock)
+    write_file_bytes(lock_path, std.bytes.of_str(lock_json).view_of(), false)?
+
+    execute_installs(composed.installs, project_dir, opts, mut cmd_actions, mut warnings)?
+    execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+
+    ScaffoldReport {
+        target_dir: project_dir.clone(),
+        stack_id,
+        stack_version: composed.root_manifest.version.clone(),
+        dry_run: false,
+        files: file_actions,
+        commands: cmd_actions,
+        warnings,
+    }
+}
+
+pub fn run_show(
+    raw_source: str,
+    ref_override: Option<str>,
+    subdir_override: Option<str>,
+    offline: bool,
+    cfg: zpkg.config.GlobalConfig,
+) -> ShowReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let home_env = std.sys.Env.var("HOME")
+    let spec = zpkg.source_parse.parse_source(raw_source, ref_override, subdir_override, home_env)?
+    let resolved = zpkg.source.resolve_source(spec, cfg, offline)?
+    let manifest = zpkg.layers.load_stack_manifest(resolved.stack_dir)?
+
+    // Use defaults / placeholder values for required vars without defaults so show never fails on prompts
+    let preview_vars = std.OrderedMap.new<str, str>()
+    for vdef in manifest.vars {
+        if vdef.default_val is .None {
+            let ph = match vdef.var_type {
+                .Bool => "true",
+                .Choice => if !vdef.options.is_empty() { vdef.options[0].clone() } else { "choice" },
+                .Str => vdef.name.clone(),
+            }
+            preview_vars.insert(vdef.name.clone(), move ph)
+        }
+    }
+    let composed = zpkg.layers.compose_stack(resolved, preview_vars, { _, _ => .None }, cfg, offline)?
+    let file_paths: Vec<str> = []
+    composed.files.for_each { k, _ => file_paths.push(k.clone()) }
+    ShowReport {
+        manifest: composed.root_manifest,
+        resolved: composed.root_resolved,
+        layers: composed.layers,
+        file_paths,
+        installs: composed.installs,
+        hooks: composed.hooks,
+    }
+}
+
+pub fn run_init_stack(
+    name: str,
+    kind: zpkg.manifest.StackKind,
+    dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let clean = name.trim()
+    if clean.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "stack name cannot be empty" }
+    }
+    let kind_s = zpkg.manifest.stack_kind_str(kind)
+    let stack_toml = """
+name = "$clean"
+version = "0.1.0"
+kind = "$kind_s"
+description = "Custom zpkg $kind_s"
+categories = []
+
+[[vars]]
+name = "project_name"
+type = "string"
+prompt = "Project name"
+default = "my-app"
+required = true
+
+[template]
+root = "template"
+skip = []
+exclude = [".DS_Store"]
+"""
+    let readme_tpl = """
+# {{ project_name }}
+
+Scaffolded with `$clean`.
+"""
+    let mpath = std.path.join(dir, "stack.toml")
+    let rpath = std.path.join(std.path.join(dir, "template"), "README.md")
+    write_file_bytes(mpath, std.bytes.of_str(stack_toml).view_of(), false)?
+    write_file_bytes(rpath, std.bytes.of_str(readme_tpl).view_of(), false)?
+    ["stack.toml", "template/README.md"]
+}
