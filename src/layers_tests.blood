@@ -274,3 +274,37 @@ when = "use_ci"
         assert composed.files.is_empty()
     }
 }
+
+test "rejects symlinked template root directory and preserves binary passthrough" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_root_sym_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let secret_dir = tmp.join("secrets")?
+        write_file_str(std.path.join(secret_dir, "key.txt"), "top-secret")?
+
+        let sdir = tmp.join("evil_root_sym")?
+        write_file_str(std.path.join(sdir, "stack.toml"), "name = \"evil\"\nversion = \"0.1.0\"\n")?
+        std.sys.Fs.symlink(secret_dir, std.path.join(sdir, "template"))?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let resolved = zpkg.source.resolve_source(zpkg.source_parse.parse_source(sdir, .None, .None, .None)?, cfg, false)?
+        let res = try compose_stack(resolved, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)
+        match res {
+            .Err(zpkg.error.ZpkgError.SymlinkRejected { .. }) => assert true,
+            _ => assert false,
+        }
+
+        // Binary file with NUL bytes passes through compose_stack verbatim without templating
+        let bstack = tmp.join("bin_stack")?
+        write_file_str(std.path.join(bstack, "stack.toml"), "name = \"b\"\nversion = \"0.1.0\"\n")?
+        std.sys.Fs.make_dir_all(std.path.join(bstack, "template"))?
+        let raw_bin: Vec<u8> = [0x89u8, 0x50u8, 0x00u8, 0x7bu8, 0x7bu8, 0x7du8, 0x7du8]
+        std.sys.Fs.write_atomic(std.path.join(bstack, "template/logo.bin"), raw_bin.view_of())?
+        let bres = zpkg.source.resolve_source(zpkg.source_parse.parse_source(bstack, .None, .None, .None)?, cfg, false)?
+        let bcomp = compose_stack(bres, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)?
+        let bf = bcomp.files.get("logo.bin")?
+        assert bf.is_binary == true
+        assert bf.bytes == raw_bin
+    }
+}

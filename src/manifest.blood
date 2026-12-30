@@ -246,6 +246,28 @@ priv fn parse_var_type(s: str, path: str) -> VarType fails { zpkg.error.ZpkgErro
     }
 }
 
+priv fn get_opt_str_strict(v: toml.Value, key: str, path: str) -> Option<str> fails { zpkg.error.ZpkgError } {
+    match v.get(key) {
+        .None => .None,
+        .Some(.Str { v: s }) => .Some(s.clone()),
+        .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "field '$key' must be a string" },
+    }
+}
+
+priv fn is_hex_chars(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let raw = std.bytes.of_str(s)
+    for b in raw.view_of() {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 priv fn read_str_list(v: toml.Value, key: str, path: str) -> Vec<str> fails { zpkg.error.ZpkgError } {
     let out: Vec<str> = []
     if v.get_array(key) is .Some(items) {
@@ -284,7 +306,8 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
     let _ = semver.Version.parse(version) catch {
         e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid semver version '$version': $e" }
     }
-    let kind = parse_stack_kind(doc.get_str("kind") ?? "project", path_label)?
+    let kind_raw = get_opt_str_strict(doc, "kind", path_label)? ?? "project"
+    let kind = parse_stack_kind(kind_raw, path_label)?
     let description = doc.get_str("description") ?? ""
     let categories = read_str_list(doc, "categories", path_label)?
 
@@ -322,7 +345,8 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
             if vname.is_empty() {
                 fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[vars]] entry missing 'name'" }
             }
-            let vtype = parse_var_type(item.get_str("type") ?? "string", path_label)?
+            let vtype_raw = get_opt_str_strict(item, "type", path_label)? ?? "string"
+            let vtype = parse_var_type(vtype_raw, path_label)?
             let prompt = item.get_str("prompt") ?? vname.clone()
             let required = item.get_bool("required") ?? false
             let options = read_str_list(item, "options", path_label)?
@@ -364,9 +388,11 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
     let tmpl_skip: Vec<str> = []
     let tmpl_exclude: Vec<str> = []
     if doc.get_table("template") is .Some(ttbl) {
-        let r = (ttbl.get_str("root") ?? "template").trim()
-        if !r.is_empty() {
-            tmpl_root = r
+        if get_opt_str_strict(ttbl, "root", path_label)? is .Some(r_raw) {
+            let r = r_raw.trim()
+            if !r.is_empty() {
+                tmpl_root = zpkg.source_parse.validate_contained_relpath(r, true, "$path_label [template].root")?
+            }
         }
         tmpl_skip = read_str_list(ttbl, "skip", path_label)?
         tmpl_exclude = read_str_list(ttbl, "exclude", path_label)?
@@ -380,8 +406,8 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
             if g.is_empty() {
                 fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[files]] entry missing 'glob'" }
             }
-            let when_expr = (item.get_str("when") ?? "").trim()
-            let merge: Option<MergeMode> = if item.get_str("merge") is .Some(ms) {
+            let when_expr = (get_opt_str_strict(item, "when", path_label)? ?? "").trim()
+            let merge: Option<MergeMode> = if get_opt_str_strict(item, "merge", path_label)? is .Some(ms) {
                 let m = parse_merge_mode(ms) catch {
                     _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid merge mode '$ms' for file rule '$g'" }
                 }
@@ -533,9 +559,23 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                     let tap = json_get_str(item, "tap")
                     let ref_name = json_get_str(item, "ref")
                     let rev = json_get_str(item, "rev")
-                    let subdir = json_get_str(item, "subdir")
+                    let raw_subdir = json_get_str(item, "subdir")
+                    let subdir = if raw_subdir.is_empty() {
+                        ""
+                    } else {
+                        zpkg.source_parse.validate_contained_relpath(raw_subdir, false, "$path_label applied[$i].subdir")?
+                    }
                     let stack_version = json_get_str(item, "stack_version")
                     let base_snapshot = json_get_str(item, "base_snapshot")
+                    if !base_snapshot.is_empty() {
+                        let snap_hex = base_snapshot.strip_prefix("blake3:") catch { NotFound { .. } => base_snapshot.clone() }
+                        if !is_hex_chars(snap_hex) {
+                            fail zpkg.error.ZpkgError.InvalidManifest {
+                                path: path_label.clone(),
+                                msg: "invalid base_snapshot digest '$base_snapshot' in applied[$i]",
+                            }
+                        }
+                    }
                     let answers = if item.get_view("answers") is .Some(av) {
                         json_read_str_map(av)
                     } else {

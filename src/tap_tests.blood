@@ -145,3 +145,74 @@ source = "git+file://$ext_repo"
         assert res_ext.trusted == false
     }
 }
+
+test "tap_add rejects dot name and preserves existing taps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_dot_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let tap_repo = tmp.join("good_tap")?
+        setup_tap_repo(tap_repo, "name = \"good\"\n[[stacks]]\nname = \"s\"\nsource = \"./stacks/blood-cli\"\n")?
+
+        // On an empty taps dir, "." must be rejected (otherwise git clones directly into taps/ root)
+        let cfg_empty = zpkg.config.load_or_init(tmp.join("zpkg_home_empty")?)?
+        assert (try tap_add(mut cfg_empty, ".", "git+file://$tap_repo", false, false)).is_err()
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        tap_add(mut cfg, "good", "git+file://$tap_repo", false, false)?
+        assert std.sys.Fs.exists(std.path.join(cfg.taps_dir(), "good"))?
+
+        // Attempting to add tap named "." must fail AND must NOT wipe taps/good
+        assert (try tap_add(mut cfg, ".", "git+file://$tap_repo", false, false)).is_err()
+        assert std.sys.Fs.exists(std.path.join(cfg.taps_dir(), "good"))?
+    }
+}
+
+test "rejects tap relative escape, remote tap local target, and recursive tap cycles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_sec_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let outside = tmp.join("outside_stack")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write_atomic(std.path.join(outside, "stack.toml"), std.bytes.of_str("name = \"out\"\nversion = \"0.1.0\"\n").view_of())?
+
+        let tap_a = tmp.join("tap_a")?
+        setup_tap_repo(tap_a, """
+name = "ta"
+[[stacks]]
+name = "escape"
+source = "../../outside_stack"
+[[stacks]]
+name = "local_abs"
+source = "$outside"
+[[stacks]]
+name = "loop_a"
+source = "tb/loop_b"
+""")?
+
+        let tap_b = tmp.join("tap_b")?
+        setup_tap_repo(tap_b, """
+name = "tb"
+[[stacks]]
+name = "loop_b"
+source = "ta/loop_a"
+""")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        tap_add(mut cfg, "ta", "git+file://$tap_a", false, false)?
+        tap_add(mut cfg, "tb", "git+file://$tap_b", false, false)?
+
+        // Relative ../ escape must fail
+        let s_esc = zpkg.source_parse.parse_source("ta/escape", .None, .None, .None)?
+        assert (try zpkg.source.resolve_source(s_esc, cfg, false)).is_err()
+
+        // Remote git tap pointing to a local filesystem path must fail (cannot escalate to local trust)
+        let s_loc = zpkg.source_parse.parse_source("ta/local_abs", .None, .None, .None)?
+        assert (try zpkg.source.resolve_source(s_loc, cfg, false)).is_err()
+
+        // Recursive tap alias cycle must fail cleanly instead of overflowing stack
+        let s_cyc = zpkg.source_parse.parse_source("ta/loop_a", .None, .None, .None)?
+        assert (try zpkg.source.resolve_source(s_cyc, cfg, false)).is_err()
+    }
+}

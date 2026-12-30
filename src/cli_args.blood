@@ -456,6 +456,24 @@ priv fn dispatch_matched(
                 w.field_array("files") { mut w =>
                     for fp in rep.file_paths { w.str(fp) }
                 }
+                w.field_array("installs") { mut w =>
+                    for pi in rep.installs {
+                        w.object { mut w =>
+                            w.field_str("name", pi.step.name)
+                            w.field_str("command", pi.step.command)
+                            w.field_str("when_file", pi.step.when_file)
+                            w.field_bool("trusted", pi.trusted)
+                            w.field_array("candidates") { mut w =>
+                                for cand in pi.step.candidates {
+                                    w.object { mut w =>
+                                        w.field_str("bin", cand.bin)
+                                        w.field_str("cmd", cand.cmd)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 w.field_array("hooks") { mut w =>
                     for ph in rep.hooks {
                         w.object { mut w =>
@@ -488,6 +506,21 @@ priv fn dispatch_matched(
             }
             write_stdout_line("files (${rep.file_paths.len()}):")
             for fp in rep.file_paths { write_stdout_line("  $fp") }
+            if !rep.installs.is_empty() {
+                write_stdout_line("installs:")
+                for pi in rep.installs {
+                    let tr = if pi.trusted { "trusted" } else { "untrusted" }
+                    if !pi.step.command.is_empty() {
+                        write_stdout_line("  - [${pi.step.name}][$tr] ${pi.step.command}")
+                    } else {
+                        let cnames: Vec<str> = []
+                        for cand in pi.step.candidates {
+                            cnames.push("${cand.bin}: ${cand.cmd}")
+                        }
+                        write_stdout_line("  - [${pi.step.name}][$tr] candidates: ${std.text.join(cnames, ", ")}")
+                    }
+                }
+            }
             if !rep.hooks.is_empty() {
                 write_stdout_line("hooks:")
                 for ph in rep.hooks {
@@ -580,6 +613,17 @@ priv fn dispatch_matched(
                         write_entry_drift_json(mut w, ed)
                     }
                 }
+                w.field_array("commands") { mut w =>
+                    for c in rep.commands {
+                        w.object { mut w =>
+                            w.field_str("kind", c.kind)
+                            w.field_str("name", c.name)
+                            w.field_str("command", c.command)
+                            w.field_str("origin", c.origin)
+                            w.field_str("status", c.status)
+                        }
+                    }
+                }
             }
             write_stdout_line(w.finish())
         } else {
@@ -589,6 +633,9 @@ priv fn dispatch_matched(
                 for f in ed.files {
                     write_stdout_line("  [${zpkg.drift.file_status_str(f.status)}] ${f.path}")
                 }
+            }
+            for c in rep.commands {
+                write_stdout_line("  [${c.status}] ${c.kind}: ${c.name} (${c.command})")
             }
             if rep.has_conflicts {
                 std.sys.Stdio.eprintln("Update finished with unresolved conflicts.")

@@ -35,7 +35,75 @@ priv fn split_ref(s: str) -> (str, str) {
     }
 }
 
-priv fn validate_clean_subdir(sub: str) -> str fails { zpkg.error.ZpkgError } {
+pub fn validate_git_ref(ref_name: str) fails { zpkg.error.ZpkgError } {
+    if ref_name.is_empty() {
+        return
+    }
+    if ref_name.starts_with("-") {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid git ref '$ref_name': must not start with '-'" }
+    }
+    let raw = std.bytes.of_str(ref_name)
+    for b in raw.view_of() {
+        if b == 0u8 || b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid control or whitespace byte in git ref '$ref_name'" }
+        }
+    }
+}
+
+pub fn validate_contained_relpath(sub: str, allow_dot: bool, label: str) -> str fails { zpkg.error.ZpkgError } {
+    let raw = std.bytes.of_str(sub)
+    for b in raw.view_of() {
+        if b == 0u8 || b == 92u8 {
+            fail zpkg.error.ZpkgError.PathTraversal { path: "$label: '$sub'" }
+        }
+    }
+    if sub.starts_with("/") {
+        fail zpkg.error.ZpkgError.PathTraversal { path: "$label: '$sub'" }
+    }
+    if sub.len() >= 2 && sub.byte(1) == 58u8 {
+        fail zpkg.error.ZpkgError.PathTraversal { path: "$label: '$sub'" }
+    }
+    let trimmed = trim_slashes(sub)
+    if trimmed.is_empty() {
+        if allow_dot {
+            return "."
+        }
+        return ""
+    }
+    let parts = trimmed.split("/")
+    let clean: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if clean.is_empty() {
+                fail zpkg.error.ZpkgError.PathTraversal { path: "$label: '$sub'" }
+            }
+            clean = clean.slice(0, clean.len() - 1)
+        } else {
+            clean.push(part.clone())
+        }
+    }
+    if clean.is_empty() {
+        if allow_dot {
+            return "."
+        }
+        return ""
+    }
+    std.text.join(clean, "/")
+}
+
+pub fn validate_clean_subdir(sub: str) -> str fails { zpkg.error.ZpkgError } {
+    if sub.is_empty() {
+        return ""
+    }
+    let raw = std.bytes.of_str(sub)
+    for b in raw.view_of() {
+        if b == 0u8 || b == 92u8 {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid character in subdir: '$sub'" }
+        }
+    }
     let trimmed = trim_slashes(sub)
     if trimmed.is_empty() {
         return ""
@@ -81,6 +149,7 @@ priv fn parse_shorthand(host: str, rest: str, ref_override: Option<str>, subdir_
     }
     let inline_subdir = std.text.join(sub_parts, "/")
     let final_ref = if ref_override is .Some(v) { v.clone() } else { inline_ref }
+    validate_git_ref(final_ref)?
     let raw_sub = if subdir_override is .Some(v) { v.clone() } else { inline_subdir }
     let final_sub = validate_clean_subdir(raw_sub)?
     let clean_repo = if repo.ends_with(".git") {
@@ -117,18 +186,45 @@ priv fn parse_git_url(raw_url: str, ref_override: Option<str>, subdir_override: 
     }
     let (body, inline_ref) = split_ref(stripped)
     let (url, inline_subdir) = split_git_url_subdir(body)
-    // Verify URL actually has a host/path after scheme
-    if url == "https://" || url == "http://" || url == "ssh://" || url == "git@" || url.len() < 8 {
-        fail zpkg.error.ZpkgError.InvalidSource { msg: "incomplete git URL: '$raw_url'" }
+    if url.is_empty() || url.starts_with("-") {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid git URL: '$raw_url'" }
     }
-    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("ssh://") {
+    let ubytes = std.bytes.of_str(url)
+    for b in ubytes.view_of() {
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid control byte in git URL: '$raw_url'" }
+        }
+    }
+    let is_http_like = url.starts_with("https://") || url.starts_with("http://") || url.starts_with("ssh://") || url.starts_with("git://")
+    let is_file = url.starts_with("file://")
+    let is_scp = url.starts_with("git@")
+    if !is_http_like && !is_file && !is_scp {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "unsupported git URL scheme (expected https://, http://, ssh://, git://, file://, or git@host:path): '$raw_url'" }
+    }
+    if is_http_like {
         let scheme_end = (url.find("://") catch { NotFound { .. } => 0u64 }) + 3
         let after = slice_owned(url, scheme_end, url.len())
-        if !after.contains("/") || after.starts_with("/") {
-            fail zpkg.error.ZpkgError.InvalidSource { msg: "git URL missing repository path: '$raw_url'" }
+        let slash_pos = after.find("/") catch { NotFound { .. } => after.len() }
+        if slash_pos == 0 || slash_pos + 1 >= after.len() {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "git URL missing host or repository path: '$raw_url'" }
+        }
+    } else if is_file {
+        if url.len() <= 7 {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "empty path in git file:// URL: '$raw_url'" }
+        }
+    } else if is_scp {
+        let after_at = slice_owned(url, 4, url.len())
+        let colon_pos = after_at.find(":") catch { NotFound { .. } => after_at.len() }
+        if colon_pos == 0 || colon_pos + 1 >= after_at.len() {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid SCP git URL (expected git@host:path): '$raw_url'" }
+        }
+        let host_part = slice_owned(after_at, 0, colon_pos)
+        if host_part.starts_with("-") || host_part.contains("/") {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid host in SCP git URL: '$raw_url'" }
         }
     }
     let final_ref = if ref_override is .Some(v) { v.clone() } else { inline_ref }
+    validate_git_ref(final_ref)?
     let raw_sub = if subdir_override is .Some(v) { v.clone() } else { inline_subdir }
     let final_sub = validate_clean_subdir(raw_sub)?
     SourceSpec.Git { url, subdir: final_sub, ref_name: final_ref }
@@ -194,6 +290,7 @@ pub fn parse_source(
     // 4. Tap alias: `<name>[#ref]` or `<tap>/<name>[#ref]`
     let (body, inline_ref) = split_ref(s)
     let final_ref = if ref_override is .Some(v) { v.clone() } else { inline_ref }
+    validate_git_ref(final_ref)?
     let final_sub = validate_clean_subdir(if subdir_override is .Some(v) { v.clone() } else { "" })?
     if body.contains(":") {
         fail zpkg.error.ZpkgError.InvalidSource { msg: "unknown source scheme in '$s'" }

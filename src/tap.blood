@@ -39,10 +39,7 @@ pub fn tap_add(
     trusted: bool,
     offline: bool,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
-    let clean_name = name.trim()
-    if clean_name.is_empty() || clean_name.contains("/") || clean_name.contains("..") {
-        fail zpkg.error.ZpkgError.TapError { msg: "invalid tap name '$name'" }
-    }
+    let clean_name = zpkg.config.validate_tap_name(name)?
     for existing in cfg.taps {
         if existing.name == clean_name {
             fail zpkg.error.ZpkgError.TapError { msg: "tap '$clean_name' already exists (remove it first)" }
@@ -69,9 +66,10 @@ pub fn tap_add(
             let dest = std.path.join(cfg.taps_dir(), clean_name)
             let _ = try std.sys.Fs.remove_tree(dest)
             let clone_args: Vec<str> = if ref_name.is_empty() {
-                ["clone", url.clone(), dest.clone()]
+                ["clone", "--", url.clone(), dest.clone()]
             } else {
-                ["clone", "--branch", ref_name.clone(), url.clone(), dest.clone()]
+                zpkg.source_parse.validate_git_ref(ref_name)?
+                ["clone", "--branch", ref_name.clone(), "--", url.clone(), dest.clone()]
             }
             let _ = zpkg.source.git_run(clone_args, "")?
             let _ = load_tap_catalog(dest) catch {

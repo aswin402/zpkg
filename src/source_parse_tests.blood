@@ -84,3 +84,13 @@ test "normalize_git_url and is_commit_sha" {
     assert !is_commit_sha("v0.1.0")
     assert !is_commit_sha("9f86d081884c7d659a2feaa0c55ad015a3bf4f1z")
 }
+
+test "rejects git argument injection, ext helper, and leading-dash refs" {
+    assert (try parse_source("git+--upload-pack=touch /tmp/pwn", .None, .None, .None)).is_err()
+    assert (try parse_source("git+ext::sh -c touch /tmp/pwn", .None, .None, .None)).is_err()
+    assert (try parse_source("git+fd::0/repo", .None, .None, .None)).is_err()
+    assert (try parse_source("gh:owner/repo#--exec=evil", .None, .None, .None)).is_err()
+    assert (try parse_source("gh:owner/repo", .Some("-v"), .None, .None)).is_err()
+    assert (try parse_source("https://github.com/owner/repo.git#-badref", .None, .None, .None)).is_err()
+    assert (try parse_source("my-tap/stack#-badref", .None, .None, .None)).is_err()
+}

@@ -213,3 +213,54 @@ test "rejects unsupported zpkg.json schema_version" {
     let raw = r#"{"schema_version": 99, "project": {"name": "x"}, "applied": []}"#
     assert (try parse_project_lock(raw, "zpkg.json")).is_err()
 }
+
+test "rejects escaping template root and wrong-typed stack manifest fields" {
+    let abs_root = """
+name = "evil"
+version = "0.1.0"
+[template]
+root = "/etc"
+"""
+    assert (try parse_stack_toml(abs_root, "stack.toml")).is_err()
+
+    let parent_root = """
+name = "evil"
+version = "0.1.0"
+[template]
+root = "../secrets"
+"""
+    assert (try parse_stack_toml(parent_root, "stack.toml")).is_err()
+
+    let bad_merge = """
+name = "bad"
+version = "0.1.0"
+[[files]]
+glob = "*.json"
+merge = 123
+"""
+    assert (try parse_stack_toml(bad_merge, "stack.toml")).is_err()
+
+    let bad_kind = """
+name = "bad"
+version = "0.1.0"
+kind = 42
+"""
+    assert (try parse_stack_toml(bad_kind, "stack.toml")).is_err()
+
+    let bad_vtype = """
+name = "bad"
+version = "0.1.0"
+[[vars]]
+name = "x"
+type = true
+"""
+    assert (try parse_stack_toml(bad_vtype, "stack.toml")).is_err()
+}
+
+test "rejects escaping subdir and malformed base_snapshot in zpkg.json" {
+    let bad_sub = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "https://example.com/r.git", "subdir": "../../etc", "stack_version": "0.1.0", "base_snapshot": "", "answers": {}, "layers": [], "files": {}}]}"#
+    assert (try parse_project_lock(bad_sub, "zpkg.json")).is_err()
+
+    let bad_snap = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "blake3:../../etc", "answers": {}, "layers": [], "files": {}}]}"#
+    assert (try parse_project_lock(bad_snap, "zpkg.json")).is_err()
+}

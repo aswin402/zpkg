@@ -239,3 +239,68 @@ test "run_init_stack creates valid editable stack.toml and template/" {
         assert parsed.kind == zpkg.manifest.StackKind.Project
     }
 }
+
+test "interactive run_new prompts for missing child layer variables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_scaf_child_prompt_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let child = tmp.join("child")?
+        write_s(std.path.join(child, "stack.toml"), """
+name = "child"
+version = "0.1.0"
+kind = "layer"
+[[vars]]
+name = "token_label"
+prompt = "Token label"
+required = true
+""")?
+        write_s(std.path.join(child, "template/child.txt"), "label={{ token_label }}\n")?
+
+        let root = tmp.join("root")?
+        write_s(std.path.join(root, "stack.toml"), """
+name = "root"
+version = "0.1.0"
+[[layers]]
+source = "../child"
+""")?
+        write_s(std.path.join(root, "template/root.txt"), "ok\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let out = tmp.join("out")?
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("from_tty\n")
+            let _ = run_new(.Some(root), .Some(out.clone()), ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: false }, cfg)?
+        }
+        let body = std.text.from_utf8(std.sys.Fs.read(std.path.join(out, "child.txt"))?)?
+        assert body == "label=from_tty\n"
+    }
+}
+
+test "find_bin_on_path resolves symlinked executables and skips non-executable files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_scaf_bin_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let bin_dir = tmp.join("bin")?
+        let real_dir = tmp.join("real")?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(real_dir)?
+
+        // Non-executable regular file (0o644 via write_atomic)
+        let non_exec = std.path.join(bin_dir, "nonexec_tool")
+        std.sys.Fs.write_atomic(non_exec, std.bytes.of_str("#!/bin/sh\necho no\n").view_of())?
+
+        // Executable regular file (0o755) + symlink on PATH
+        let real_exec = std.path.join(real_dir, "real_tool")
+        write_file_bytes(real_exec, std.bytes.of_str("#!/bin/sh\necho ok\n").view_of(), true)?
+        std.sys.Fs.symlink(real_exec, std.path.join(bin_dir, "sym_tool"))?
+
+        let env_map = std.sys.EnvMap.from([("PATH", bin_dir)])?
+        provide { std.sys.Env.Fixed(move env_map) } {
+            assert !find_bin_on_path("nonexec_tool")
+            assert find_bin_on_path("sym_tool")
+        }
+    }
+}

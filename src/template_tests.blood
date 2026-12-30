@@ -94,3 +94,9 @@ test "is_binary_bytes detects NUL bytes and preserves valid UTF-8" {
     let bin: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0x0au8]
     assert is_binary_bytes(bin.view_of())
 }
+
+test "raw block handles unmatched opening stmt delimiter" {
+    let vars = std.OrderedMap.new<str, str>()
+    let tpl = "{% raw %}printf(\"{%\");{% endraw %}"
+    assert render_str(tpl, vars, "t.c")? == "printf(\"{%\");"
+}

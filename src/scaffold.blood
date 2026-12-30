@@ -206,34 +206,19 @@ priv fn pick_stack_interactive(
     fail zpkg.error.ZpkgError.InvalidSource { msg: "stack selection cancelled" }
 }
 
-priv fn prompt_missing_vars_for_root(
-    resolved: zpkg.source.ResolvedSource,
-    mut vars: std.OrderedMap<str, str>,
-    yes: bool,
-    json_mode: bool,
-) needs { std.sys.Fs, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
-    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
-        return
-    }
-    let manifest = zpkg.layers.load_stack_manifest(resolved.stack_dir)?
-    for vdef in manifest.vars {
-        if vars.get_cloned(vdef.name).is_none() {
-            if prompt_var("", vdef, yes, json_mode) is .Some(val) {
-                vars.insert(vdef.name.clone(), move val)
-            }
-        }
-    }
-}
-
 priv fn find_bin_on_path(bin: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Some(path_env) = std.sys.Env.var("PATH") else { return false }
     let dirs = std.path.split_paths(path_env)
     for d in dirs {
         if d.is_empty() { continue }
         let candidate = std.path.join(d, bin)
-        let st = try std.sys.Fs.stat(candidate)
+        let resolved = match try std.sys.Fs.resolve(candidate) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let st = try std.sys.Fs.stat(resolved)
         if st is .Ok(s) {
-            if s.kind == std.sys.FileKind.File {
+            if s.kind == std.sys.FileKind.File && (s.mode & 73u16) != 0u16 {
                 return true
             }
         }
@@ -523,9 +508,8 @@ pub fn run_new(
     let spec = zpkg.source_parse.parse_source(src_str, opts.ref_override, opts.subdir_override, home_env)?
     let resolved = zpkg.source.resolve_source(spec, cfg, opts.offline)?
 
-    let vars_in = opts.vars.clone()
-    prompt_missing_vars_for_root(resolved, mut vars_in, opts.yes, opts.json_mode)?
-    let composed = zpkg.layers.compose_stack(resolved, vars_in, { _, _ => .None }, cfg, opts.offline)?
+    let interactive = !opts.yes && !opts.json_mode
+    let composed = zpkg.layers.compose_stack_interactive(resolved, opts.vars, std.OrderedMap.new<str, str>(), interactive, cfg, opts.offline)?
 
     let target_dir = match target_dir_opt {
         .Some(d) => d.clone(),
@@ -662,9 +646,8 @@ pub fn run_apply(
     let spec = zpkg.source_parse.parse_source(raw_source, opts.ref_override, opts.subdir_override, home_env)?
     let resolved = zpkg.source.resolve_source(spec, cfg, opts.offline)?
 
-    let vars_in = opts.vars.clone()
-    prompt_missing_vars_for_root(resolved, mut vars_in, opts.yes, opts.json_mode)?
-    let composed = zpkg.layers.compose_stack(resolved, vars_in, { _, _ => .None }, cfg, opts.offline)?
+    let interactive = !opts.yes && !opts.json_mode
+    let composed = zpkg.layers.compose_stack_interactive(resolved, opts.vars, std.OrderedMap.new<str, str>(), interactive, cfg, opts.offline)?
 
     let stack_id = if opts.custom_id is .Some(cid) { cid.clone() } else { composed.root_manifest.name.clone() }
     let lock_path = std.path.join(project_dir, "zpkg.json")

@@ -630,6 +630,11 @@ priv fn find_endraw(input: str, from: u64) -> Option<(u64, u64, bool)> {
         if close >= n {
             return .None
         }
+        let nested = input.find_from("{%", p + 2) catch { NotFound { .. } => close }
+        if nested < close {
+            i = nested
+            continue
+        }
         let inner_start = p + 2
         let inner_end = close
         let trim_r = false
@@ -927,6 +932,30 @@ pub fn render_str(
     }
 }
 
+pub fn validate_rel_path(rendered: str) -> str fails { zpkg.error.ZpkgError } {
+    if rendered.is_empty() || rendered.starts_with("/") || rendered.contains("\\") {
+        fail zpkg.error.ZpkgError.PathTraversal { path: rendered.clone() }
+    }
+    let raw = std.bytes.of_str(rendered)
+    let v = raw.view_of()
+    for b in v {
+        if b == 0u8 {
+            fail zpkg.error.ZpkgError.PathTraversal { path: rendered.clone() }
+        }
+    }
+    // Reject Windows drive prefix like C:...
+    if v.len() >= 2 && is_ascii_alpha(v[0]) && v[1] == 58u8 {
+        fail zpkg.error.ZpkgError.PathTraversal { path: rendered.clone() }
+    }
+    let parts = rendered.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail zpkg.error.ZpkgError.PathTraversal { path: rendered.clone() }
+        }
+    }
+    rendered.clone()
+}
+
 pub fn render_rel_path(
     rel_path: str,
     vars: std.OrderedMap<str, str>,
@@ -935,27 +964,7 @@ pub fn render_rel_path(
         fail zpkg.error.ZpkgError.PathTraversal { path: rel_path.clone() }
     }
     let rendered = render_str(rel_path, vars, "<path>")?
-    if rendered.is_empty() || rendered.starts_with("/") || rendered.contains("\\") {
-        fail zpkg.error.ZpkgError.PathTraversal { path: rendered }
-    }
-    let raw = std.bytes.of_str(rendered)
-    let v = raw.view_of()
-    for b in v {
-        if b == 0u8 {
-            fail zpkg.error.ZpkgError.PathTraversal { path: rendered }
-        }
-    }
-    // Reject Windows drive prefix like C:...
-    if v.len() >= 2 && is_ascii_alpha(v[0]) && v[1] == 58u8 {
-        fail zpkg.error.ZpkgError.PathTraversal { path: rendered }
-    }
-    let parts = rendered.split("/")
-    for seg in parts {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            fail zpkg.error.ZpkgError.PathTraversal { path: rendered }
-        }
-    }
-    rendered
+    validate_rel_path(rendered)?
 }
 
 pub fn is_binary_bytes(bytes: [u8]) -> bool {

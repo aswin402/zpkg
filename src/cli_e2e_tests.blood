@@ -162,3 +162,53 @@ source = "./stacks/starter"
         let _ = std.json.Value.parse(o_cc)?
     }
 }
+
+test "show includes installers and update includes post_update hook commands" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_cmds_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+
+        let stack = tmp.join("mystack")?
+        write_e2e(std.path.join(stack, "stack.toml"), """
+name = "mystack"
+version = "0.1.0"
+[[install]]
+name = "deps"
+command = "echo installing"
+[[hooks]]
+phase = "post_update"
+name = "after-up"
+command = "echo updated"
+""")?
+        write_e2e(std.path.join(stack, "template/a.txt"), "v1\n")?
+
+        // show --json includes installs
+        let (csj, osj, _) = run_captured(["--home", home.clone(), "--json", "show", stack.clone()])?
+        assert csj == 0u8
+        let j_show = std.json.Value.parse(osj)?
+        let .Some(insts) = j_show.get_view("installs") else { assert false; return }
+        assert insts.encode().contains("echo installing")
+
+        // human show includes installs
+        let (csh, osh, _) = run_captured(["--home", home.clone(), "show", stack.clone()])?
+        assert csh == 0u8
+        assert osh.contains("echo installing")
+
+        // Scaffold, bump upstream, run update --dry-run (--json and human)
+        let proj = tmp.join("proj")?
+        let (cn, _, _) = run_captured(["--home", home.clone(), "new", stack.clone(), proj.clone(), "--no-install", "--yes"])?
+        assert cn == 0u8
+        write_e2e(std.path.join(stack, "template/a.txt"), "v2\n")?
+
+        let (cuj, ouj, _) = run_captured(["--home", home.clone(), "--json", "update", "--dir", proj.clone(), "--dry-run", "--yes"])?
+        assert cuj == 0u8
+        let j_upd = std.json.Value.parse(ouj)?
+        let .Some(cmds) = j_upd.get_view("commands") else { assert false; return }
+        assert cmds.encode().contains("echo updated")
+
+        let (cuh, ouh, _) = run_captured(["--home", home.clone(), "update", "--dir", proj.clone(), "--dry-run", "--yes"])?
+        assert cuh == 0u8
+        assert ouh.contains("echo updated")
+    }
+}

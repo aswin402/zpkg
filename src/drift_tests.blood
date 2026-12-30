@@ -329,3 +329,217 @@ test "multi-entry diff/update rejects --ref or --var without explicit id" {
         }
     }
 }
+
+test "child layer custom answers survive update and git rev base fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_child_ans_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo = tmp.join("stack_repo")?
+        wfile(std.path.join(repo, "layers/child/stack.toml"), """
+name = "child"
+version = "0.1.0"
+kind = "layer"
+[[vars]]
+name = "greeting"
+default = "DEFAULT_GREETING"
+""")?
+        wfile(std.path.join(repo, "layers/child/template/child.txt"), "hi {{ greeting }}\nmid1\nmid2\nmid3\nv1\n")?
+        wfile(std.path.join(repo, "root/stack.toml"), """
+name = "root"
+version = "0.1.0"
+[[layers]]
+source = "../layers/child"
+""")?
+        wfile(std.path.join(repo, "root/template/root.txt"), "root\n")?
+        init_git(repo)?
+        let _ = commit_all(repo, "v0.1.0")?
+        let _ = zpkg.source.git_run(["tag", "v0.1.0"], repo)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let vars = std.OrderedMap.new<str, str>()
+        vars.insert("child.greeting", "CUSTOM_GREETING")
+        let _ = zpkg.scaffold.run_new(.Some("git+file://$repo//root#v0.1.0"), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars, yes: true }, cfg)?
+        assert std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "child.txt"))?)?.contains("CUSTOM_GREETING")
+
+        // Upstream v0.2.0 updates bottom line AND adds a new file referencing {{ greeting }}
+        wfile(std.path.join(repo, "layers/child/template/child.txt"), "hi {{ greeting }}\nmid1\nmid2\nmid3\nv2\n")?
+        wfile(std.path.join(repo, "layers/child/template/extra.txt"), "extra={{ greeting }}\n")?
+        let _ = zpkg.source.git_run(["add", "-A"], repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "v0.2.0"], repo)?
+        let _ = zpkg.source.git_run(["tag", "v0.2.0"], repo)?
+
+        // Wipe snapshot cache to force cross-machine Git rev fallback too
+        let _ = zpkg.source.clean_cache(cfg, false, true, true, proj.clone())?
+
+        let rep = run_update(proj.clone(), .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        assert !rep.has_conflicts
+        let after = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "child.txt"))?)?
+        let extra = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "extra.txt"))?)?
+        assert after.contains("CUSTOM_GREETING")
+        assert !after.contains("DEFAULT_GREETING")
+        assert after.contains("v2")
+        assert extra == "extra=CUSTOM_GREETING\n"
+    }
+}
+
+test "reconstruct_base pins unaliased external layer by canonical source offline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_pin_ext_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let ext = tmp.join("ext_layer")?
+        wfile(std.path.join(ext, "stack.toml"), "name = \"ext\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        wfile(std.path.join(ext, "template/ext.txt"), "base-v1\nmid1\nmid2\nmid3\nend\n")?
+        init_git(ext)?
+        let _ = commit_all(ext, "v1")?
+
+        let root = tmp.join("root_repo")?
+        wfile(std.path.join(root, "stack.toml"), """
+name = "root"
+version = "0.1.0"
+[[layers]]
+source = "git+file://$ext"
+""")?
+        wfile(std.path.join(root, "template/root.txt"), "r\n")?
+        init_git(root)?
+        let _ = commit_all(root, "init")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some("git+file://$root"), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // External layer's HEAD on main now becomes corrupt (missing stack.toml) after we've already fetched,
+        // and we check that reconstructing base uses the pinned rev directly instead of resolving HEAD first!
+        wfile(std.path.join(ext, "template/ext.txt"), "base-v2\nmid1\nmid2\nmid3\nend\n")?
+        let _ = zpkg.source.git_run(["add", "-A"], ext)?
+        let _ = zpkg.source.git_run(["commit", "-m", "v2"], ext)?
+        let _ = zpkg.source.git_run(["rm", "stack.toml"], ext)?
+        let _ = zpkg.source.git_run(["commit", "-m", "broken head"], ext)?
+        // Fetch broken head into cache so HEAD of bare repo lacks stack.toml, while pinned rev still has it!
+        let _ = zpkg.source.ensure_bare_repo(cfg, "file://$ext", "", false)?
+
+        // Delete snapshot cache so diff must reconstruct base from pinned revs offline
+        let _ = zpkg.source.clean_cache(cfg, false, true, true, proj.clone())?
+        let (_, lock) = load_project_lock_file(proj)?
+        let (base_opt, two_way, _) = reconstruct_base(lock.applied[0], cfg, true)?
+        assert !two_way
+        let .Some(bmap) = base_opt else { assert false; return }
+        let ef = bmap.get("ext.txt")?
+        assert std.text.from_utf8(ef.bytes)? == "base-v1\nmid1\nmid2\nmid3\nend\n"
+    }
+}
+
+test "diff avoids redundant second git fetch on fresh repo cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_fetch1_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo = tmp.join("repo")?
+        wfile(std.path.join(repo, "stack.toml"), "name = \"s\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(repo, "template/a.txt"), "v1\n")?
+        init_git(repo)?
+        let _ = commit_all(repo, "v1")?
+        let _ = zpkg.source.git_run(["tag", "v0.1.0"], repo)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some("git+file://$repo#v0.1.0"), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // Clear repo cache so run_diff performs a fresh bare clone (which already has all refs & tags)
+        let _ = zpkg.source.clean_cache(cfg, true, false, false, proj.clone())?
+        let _ = run_diff(proj, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>() }, cfg)?
+
+        // A fresh bare clone should NOT trigger a redundant second `git fetch` (which creates FETCH_HEAD)
+        let key = zpkg.digest.cache_key(zpkg.source_parse.normalize_git_url("file://$repo"))
+        let fetch_head = std.path.join(std.path.join(std.path.join(cfg.repos_dir(), key), "repo.git"), "FETCH_HEAD")
+        assert !(std.sys.Fs.exists(fetch_head)?)
+    }
+}
+
+test "json_merge take-upstream omits upstream-deleted keys and upstream deletion preserves user keys" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_jdel_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let brick = tmp.join("brick")?
+        wfile(std.path.join(brick, "stack.toml"), """
+name = "jbrick"
+version = "0.1.0"
+kind = "layer"
+[[files]]
+glob = "cfg.json"
+merge = "json_merge"
+""")?
+        wfile(std.path.join(brick, "template/cfg.json"), r#"{"a": "old", "dropme": "v1"}"#)?
+
+        let proj = tmp.join("proj")?
+        wfile(std.path.join(proj, "cfg.json"), r#"{"user": "keep"}"#)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let _ = zpkg.scaffold.run_apply(brick.clone(), proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // User modifies "a" (creating conflict with upstream "a": "new"), leaves "dropme" unchanged
+        wfile(std.path.join(proj, "cfg.json"), r#"{"user": "keep", "a": "local_edit", "dropme": "v1"}"#)?
+
+        // Upstream changes "a" to "upstream_new" and deletes "dropme"
+        wfile(std.path.join(brick, "template/cfg.json"), r#"{"a": "upstream_new"}"#)?
+        let r1 = run_update(proj.clone(), .None, UpdateOptions {
+            vars: std.OrderedMap.new<str, str>(),
+            conflict: ConflictMode.TakeUpstream,
+            yes: true,
+        }, cfg)?
+        assert !r1.has_conflicts
+        let j1 = std.json.Value.parse(std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "cfg.json"))?)?)?
+        assert j1.get_view("user").is_some()
+        let .Some(av) = j1.get_view("a") else { assert false; return }
+        assert av.as_str() == .Some("upstream_new")
+        assert j1.get_view("dropme").is_none()
+
+        // Now upstream deletes template/cfg.json completely: brick-owned "a" should be removed, user's file & "user" key preserved!
+        std.sys.Fs.remove(std.path.join(brick, "template/cfg.json"))?
+        let r2 = run_update(proj.clone(), .None, UpdateOptions {
+            vars: std.OrderedMap.new<str, str>(),
+            conflict: ConflictMode.TakeUpstream,
+            yes: true,
+        }, cfg)?
+        assert !r2.has_conflicts
+        assert std.sys.Fs.exists(std.path.join(proj, "cfg.json"))?
+        let j2 = std.json.Value.parse(std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "cfg.json"))?)?)?
+        assert j2.get_view("user").is_some()
+        assert j2.get_view("a").is_none()
+    }
+}
+
+test "run_update persists zpkg.json for completed entry even if later entry fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_atomic_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let s1 = tmp.join("s1")?
+        wfile(std.path.join(s1, "stack.toml"), "name = \"s1\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(s1, "template/a.txt"), "v1\n")?
+
+        let s2 = tmp.join("s2")?
+        wfile(std.path.join(s2, "stack.toml"), "name = \"s2\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        wfile(std.path.join(s2, "template/b.txt"), "b1\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some(s1.clone()), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = zpkg.scaffold.run_apply(s2.clone(), proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // Update s1 to v0.2.0 and delete s2 source directory so entry 2 fails during update
+        wfile(std.path.join(s1, "stack.toml"), "name = \"s1\"\nversion = \"0.2.0\"\n")?
+        wfile(std.path.join(s1, "template/a.txt"), "v2\n")?
+        std.sys.Fs.remove_tree(s2)?
+
+        let res = try run_update(proj.clone(), .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)
+        assert res.is_err()
+
+        // Entry 1's disk file AND zpkg.json metadata must stay in sync (v0.2.0 persisted)
+        let (_, lock) = load_project_lock_file(proj)?
+        assert lock.applied[0].stack_version == "0.2.0"
+    }
+}

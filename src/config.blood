@@ -85,6 +85,26 @@ pub fn save(c: GlobalConfig) needs { std.sys.Fs } fails { zpkg.error.ZpkgError }
     }
 }
 
+pub fn validate_tap_name(name: str) -> str fails { zpkg.error.ZpkgError } {
+    let clean = name.trim()
+    if clean.is_empty() || clean == "." || clean == ".." || clean.starts_with("-") {
+        fail zpkg.error.ZpkgError.TapError { msg: "invalid tap name '$name'" }
+    }
+    let bytes = std.bytes.of_str(clean)
+    for b in bytes.view_of() {
+        let is_ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 46u8
+            || b == 95u8
+        if !is_ok {
+            fail zpkg.error.ZpkgError.TapError { msg: "invalid character in tap name '$name' (allowed: letters, digits, '.', '-', '_')" }
+        }
+    }
+    clean
+}
+
 pub fn load_or_init(home_dir: str) -> GlobalConfig needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let cfg = GlobalConfig { home_dir: home_dir.clone(), default_trust: false, taps: [] }
     let path = cfg.config_path()
@@ -108,14 +128,15 @@ pub fn load_or_init(home_dir: str) -> GlobalConfig needs { std.sys.Fs } fails { 
     let taps: Vec<TapConfig> = []
     if doc.get_array("taps") is .Some(items) {
         for item in items {
-            let name = item.get_str("name") ?? ""
+            let raw_name = item.get_str("name") ?? ""
             let source = item.get_str("source") ?? ""
-            if name.trim().is_empty() || source.trim().is_empty() {
+            if raw_name.trim().is_empty() || source.trim().is_empty() {
                 fail zpkg.error.ZpkgError.InvalidManifest {
                     path,
                     msg: "each [[taps]] entry requires non-empty 'name' and 'source'",
                 }
             }
+            let name = validate_tap_name(raw_name)?
             let trusted = item.get_bool("trusted") ?? false
             taps.push(TapConfig { name, source, trusted })
         }

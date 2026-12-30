@@ -30,11 +30,15 @@ pub struct CacheEntryInfo {
 }
 
 pub fn git_run(args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let full_args: Vec<str> = ["-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never"]
+    for a in args {
+        full_args.push(a.clone())
+    }
     let cmd_str = "git "
     cmd_str.push(std.text.join(args, " "))
     let cmd = std.sys.Command {
         program: "git",
-        args: args.clone(),
+        args: move full_args,
         cwd: cwd.clone(),
         env: .None,
         stdout: std.sys.Stream.Capture,
@@ -61,12 +65,16 @@ priv fn repo_cache_base(cfg: zpkg.config.GlobalConfig, url: str) -> str {
     std.path.join(cfg.repos_dir(), key)
 }
 
-pub fn ensure_bare_repo(
+pub fn ensure_bare_repo_state(
     cfg: zpkg.config.GlobalConfig,
     url: str,
     pinned_rev: str,
     offline: bool,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    do_fetch: bool,
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    if url.is_empty() || url.starts_with("-") {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid git URL: '$url'" }
+    }
     let base = repo_cache_base(cfg, url)
     let bare = std.path.join(base, "repo.git")
     let exists = std.sys.Fs.exists(bare) catch {
@@ -79,20 +87,29 @@ pub fn ensure_bare_repo(
         std.sys.Fs.make_dir_all(base) catch {
             e => fail zpkg.error.io_err("create repo cache dir", e)
         }
-        let _ = git_run(["clone", "--bare", url.clone(), bare.clone()], "")?
-        return bare
+        let _ = git_run(["clone", "--bare", "--", url.clone(), bare.clone()], "")?
+        return (bare, true)
     }
-    // Already cached; skip fetch if offline OR pinned to a 40-char SHA that already exists locally
-    if offline {
-        return bare
+    if offline || !do_fetch {
+        return (bare, false)
     }
     if zpkg.source_parse.is_commit_sha(pinned_rev) {
         let check = try git_run(["--git-dir", bare.clone(), "cat-file", "-e", "$pinned_rev^{commit}"], "")
         if check.is_ok() {
-            return bare
+            return (bare, false)
         }
     }
     let _ = git_run(["--git-dir", bare.clone(), "fetch", "--tags", "--prune", "origin", "+refs/heads/*:refs/heads/*"], "")?
+    (bare, true)
+}
+
+pub fn ensure_bare_repo(
+    cfg: zpkg.config.GlobalConfig,
+    url: str,
+    pinned_rev: str,
+    offline: bool,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let (bare, _) = ensure_bare_repo_state(cfg, url, pinned_rev, offline, true)?
     bare
 }
 
@@ -116,8 +133,9 @@ pub fn checkout_rev_dir(
     }
     let stage = std.path.join(trees_dir, ".stage-$rev")
     let _ = try std.sys.Fs.remove_tree(stage)
-    let _ = git_run(["clone", "--no-checkout", bare, stage.clone()], "")?
-    let _ = git_run(["-C", stage.clone(), "checkout", "--detach", "--force", rev.clone()], "")?
+    let _ = git_run(["clone", "--no-checkout", "--", bare, stage.clone()], "")?
+    zpkg.source_parse.validate_git_ref(rev)?
+    let _ = git_run(["-C", stage.clone(), "checkout", "--detach", "--force", rev.clone(), "--"], "")?
     let dot_git = std.path.join(stage, ".git")
     let _ = try std.sys.Fs.remove_tree(dot_git)
     std.sys.Fs.rename(stage, target) catch {
@@ -133,6 +151,7 @@ pub fn checkout_rev_dir(
 }
 
 priv fn resolve_git_ref_in_bare(bare: str, ref_name: str) -> (str, str) needs { std.sys.Process } fails { zpkg.error.ZpkgError } {
+    zpkg.source_parse.validate_git_ref(ref_name)?
     if !ref_name.is_empty() {
         let rev = git_run(["--git-dir", bare.clone(), "rev-parse", "$ref_name^{commit}"], "")?.trim()
         return (ref_name.clone(), rev)
@@ -205,10 +224,30 @@ pub fn resolve_upstream_target_ref(
     resolve_git_ref_in_bare(repo_dir, current_ref)?
 }
 
-pub fn resolve_source(
+priv fn check_no_symlinks_under(base_dir: str, rel_subpath: str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    if rel_subpath.is_empty() || rel_subpath == "." {
+        return
+    }
+    let cur = base_dir.clone()
+    let parts = rel_subpath.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        cur = std.path.join(cur, seg)
+        if (try std.sys.Fs.stat(cur)) is .Ok(st) {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: cur }
+            }
+        }
+    }
+}
+
+priv fn resolve_source_inner(
     spec: zpkg.source_parse.SourceSpec,
     cfg: zpkg.config.GlobalConfig,
     offline: bool,
+    mut seen_taps: Set<str>,
 ) -> ResolvedSource needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
     match spec {
         .Local { path } => {
@@ -233,23 +272,33 @@ pub fn resolve_source(
             }
         }
         .Git { url, subdir, ref_name } => {
+            let clean_sub = if subdir.is_empty() {
+                ""
+            } else {
+                zpkg.source_parse.validate_contained_relpath(subdir, false, url)?
+            }
+            zpkg.source_parse.validate_git_ref(ref_name)?
             let bare = ensure_bare_repo(cfg, url, ref_name, offline)?
             let (resolved_ref, rev) = resolve_git_ref_in_bare(bare, ref_name)?
             let tree = checkout_rev_dir(cfg, url, rev)?
-            let stack_dir = if subdir.is_empty() {
+            if !clean_sub.is_empty() {
+                check_no_symlinks_under(tree, clean_sub)?
+            }
+            let stack_dir = if clean_sub.is_empty() {
                 tree.clone()
             } else {
-                std.path.join(tree, subdir)
+                std.path.join(tree, clean_sub)
             }
+            check_no_symlinks_under(stack_dir, "stack.toml")?
             let manifest_path = std.path.join(stack_dir, "stack.toml")
             let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
             if !has_manifest {
-                fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml found in '$url' (subdir '$subdir', rev '$rev')" }
+                fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml found in '$url' (subdir '$clean_sub', rev '$rev')" }
             }
-            let canonical = if subdir.is_empty() {
+            let canonical = if clean_sub.is_empty() {
                 url.clone()
             } else {
-                "$url//$subdir"
+                "$url//$clean_sub"
             }
             ResolvedSource {
                 stack_dir,
@@ -258,36 +307,58 @@ pub fn resolve_source(
                 tap_name: "",
                 ref_name: resolved_ref,
                 rev,
-                subdir: subdir.clone(),
+                subdir: clean_sub,
                 is_local: false,
                 trusted: cfg.default_trust,
             }
         }
         .Tap { tap, name, ref_name, subdir } => {
+            zpkg.source_parse.validate_git_ref(ref_name)?
+            let clean_extra_sub = if subdir.is_empty() {
+                ""
+            } else {
+                zpkg.source_parse.validate_contained_relpath(subdir, false, name)?
+            }
             let (tcfg, entry, tap_root) = zpkg.tap.lookup_in_taps(cfg, tap, name)?
+            let tap_key = "${tcfg.name}/${entry.name}"
+            if seen_taps.contains(tap_key) {
+                fail zpkg.error.ZpkgError.TapError { msg: "recursive tap alias cycle involving '$tap_key'" }
+            }
+            let _ = seen_taps.insert(tap_key)
+
+            let home_env = std.sys.Env.var("HOME")
+            let tap_spec = zpkg.source_parse.parse_source(tcfg.source, .None, .None, home_env)?
+            let tap_is_local = tap_spec is .Local { .. }
+
             let entry_src = entry.source.trim()
-            let is_rel = entry_src.starts_with("./") || entry_src.starts_with("../") || entry_src == "."
+            let is_rel = entry_src.starts_with("./") || entry_src.starts_with("../") || entry_src == "." || entry_src == ".."
             if !is_rel {
-                // External URL inside tap: NEVER inherits tap's trust!
-                let home_env = std.sys.Env.var("HOME")
                 let ref_ov: Option<str> = if ref_name.is_empty() { .None } else { .Some(ref_name.clone()) }
-                let sub_ov: Option<str> = if subdir.is_empty() { .None } else { .Some(subdir.clone()) }
+                let sub_ov: Option<str> = if clean_extra_sub.is_empty() { .None } else { .Some(clean_extra_sub.clone()) }
                 let ext_spec = zpkg.source_parse.parse_source(entry_src, ref_ov, sub_ov, home_env)?
-                let res = resolve_source(ext_spec, cfg, offline)?
+                if !tap_is_local && (ext_spec is .Local { .. }) {
+                    fail zpkg.error.ZpkgError.InvalidSource {
+                        msg: "remote tap '${tcfg.name}' cannot reference local filesystem source '$entry_src'",
+                    }
+                }
+                let res = resolve_source_inner(ext_spec, cfg, offline, mut seen_taps)?
                 return ResolvedSource {
                     tap_name: tcfg.name.clone(),
                     ..res
                 }
             }
-            // Relative path inside the tap itself
-            let home_env = std.sys.Env.var("HOME")
-            let tap_spec = zpkg.source_parse.parse_source(tcfg.source, .None, .None, home_env)?
+            // Relative path inside the tap itself must stay contained within tap_root
+            let safe_entry_rel = zpkg.source_parse.validate_contained_relpath(entry_src, true, "tap '${tcfg.name}' entry '${entry.name}'")?
             match tap_spec {
                 .Local { .. } => {
-                    let target_dir = std.path.normalize(std.path.join(tap_root, entry_src))
-                    let final_dir = if subdir.is_empty() { target_dir } else { std.path.join(target_dir, subdir) }
+                    let target_dir = if safe_entry_rel == "." { tap_root.clone() } else { std.path.join(tap_root, safe_entry_rel) }
+                    let final_dir = if clean_extra_sub.is_empty() { target_dir } else { std.path.join(target_dir, clean_extra_sub) }
                     let resolved_dir = std.sys.Fs.resolve(final_dir) catch {
                         e => fail zpkg.error.io_err("resolve local tap stack '$final_dir'", e)
+                    }
+                    let has_manifest = std.sys.Fs.exists(std.path.join(resolved_dir, "stack.toml")) catch { std.sys.IoError { .. } => false }
+                    if !has_manifest {
+                        fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml found in local tap '${tcfg.name}' at '$resolved_dir'" }
                     }
                     ResolvedSource {
                         stack_dir: resolved_dir.clone(),
@@ -302,25 +373,21 @@ pub fn resolve_source(
                     }
                 }
                 .Git { url, subdir: tap_sub, .. } => {
-                    let rel_clean = if entry_src.starts_with("./") {
-                        let raw = std.bytes.of_str(entry_src)
-                        let b = std.bytes.Bytes.with_capacity(raw.len() - 2)
-                        b.push_bytes(raw.view_of()[2..raw.len()])
-                        b.to_str() catch { std.Malformed { .. } => entry_src }
-                    } else {
-                        entry_src
-                    }
+                    let rel_clean = if safe_entry_rel == "." { "" } else { safe_entry_rel.clone() }
                     let combined_sub = if tap_sub.is_empty() {
                         rel_clean
+                    } else if rel_clean.is_empty() {
+                        tap_sub
                     } else {
                         "$tap_sub/$rel_clean"
                     }
-                    let final_sub = if subdir.is_empty() {
+                    let final_sub = if clean_extra_sub.is_empty() {
                         combined_sub
+                    } else if combined_sub.is_empty() {
+                        clean_extra_sub.clone()
                     } else {
-                        "$combined_sub/$subdir"
+                        "$combined_sub/$clean_extra_sub"
                     }
-                    // If ref_name is empty, read directly from the cloned tap repo on disk (local-first!)
                     if ref_name.is_empty() {
                         let rev = git_run(["-C", tap_root.clone(), "rev-parse", "HEAD"], "")?.trim()
                         let branch_res = try git_run(["-C", tap_root.clone(), "symbolic-ref", "--short", "HEAD"], "")
@@ -328,16 +395,24 @@ pub fn resolve_source(
                             .Ok(b) => b.trim(),
                             .Err(_) => "",
                         }
-                        let stack_dir = std.path.normalize(std.path.join(tap_root, entry_src))
-                        let final_dir = if subdir.is_empty() { stack_dir } else { std.path.join(stack_dir, subdir) }
+                        if !safe_entry_rel.is_empty() && safe_entry_rel != "." {
+                            check_no_symlinks_under(tap_root, safe_entry_rel)?
+                        }
+                        let stack_dir = if safe_entry_rel == "." { tap_root.clone() } else { std.path.join(tap_root, safe_entry_rel) }
+                        if !clean_extra_sub.is_empty() {
+                            check_no_symlinks_under(stack_dir, clean_extra_sub)?
+                        }
+                        let final_dir = if clean_extra_sub.is_empty() { stack_dir } else { std.path.join(stack_dir, clean_extra_sub) }
+                        check_no_symlinks_under(final_dir, "stack.toml")?
                         let has_manifest = std.sys.Fs.exists(std.path.join(final_dir, "stack.toml")) catch { std.sys.IoError { .. } => false }
                         if !has_manifest {
                             fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml found in tap '${tcfg.name}' at '$final_dir'" }
                         }
+                        let canon = if final_sub.is_empty() { url } else { "$url//$final_sub" }
                         return ResolvedSource {
                             stack_dir: final_dir,
                             repo_dir: std.path.join(tap_root, ".git"),
-                            canonical_source: "$url//$final_sub",
+                            canonical_source: canon,
                             tap_name: tcfg.name.clone(),
                             ref_name: rref,
                             rev,
@@ -346,9 +421,8 @@ pub fn resolve_source(
                             trusted: tcfg.trusted || cfg.default_trust,
                         }
                     }
-                    // Explicit ref requested on tap stack: resolve via bare repo cache
                     let git_spec = zpkg.source_parse.SourceSpec.Git { url, subdir: final_sub, ref_name: ref_name.clone() }
-                    let res = resolve_source(git_spec, cfg, offline)?
+                    let res = resolve_source_inner(git_spec, cfg, offline, mut seen_taps)?
                     ResolvedSource {
                         tap_name: tcfg.name.clone(),
                         trusted: tcfg.trusted || cfg.default_trust,
@@ -359,6 +433,15 @@ pub fn resolve_source(
             }
         }
     }
+}
+
+pub fn resolve_source(
+    spec: zpkg.source_parse.SourceSpec,
+    cfg: zpkg.config.GlobalConfig,
+    offline: bool,
+) -> ResolvedSource needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+    let seen = Set.new<str>()
+    resolve_source_inner(spec, cfg, offline, mut seen)?
 }
 
 // ── Content-addressed base snapshots ─────────────────────────────────────
@@ -442,6 +525,33 @@ pub fn save_snapshot(
     digest
 }
 
+priv fn is_valid_blake3_hex(hex: str) -> bool {
+    if hex.len() != 64 {
+        return false
+    }
+    let raw = std.bytes.of_str(hex)
+    for b in raw.view_of() {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_blob_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return false
+    }
+    let raw = std.bytes.of_str(name)
+    for b in raw.view_of() {
+        if b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
 pub fn load_snapshot(
     cfg: zpkg.config.GlobalConfig,
     digest: str,
@@ -458,8 +568,11 @@ pub fn load_snapshot(
     } else {
         trimmed
     }
-    if hex.is_empty() {
-        return .None
+    if !is_valid_blake3_hex(hex) {
+        fail zpkg.error.ZpkgError.InvalidManifest {
+            path: "snapshot",
+            msg: "invalid snapshot digest '$digest' (expected 64 hex characters)",
+        }
     }
     let snap_dir = std.path.join(cfg.snapshots_dir(), hex)
     let mpath = std.path.join(snap_dir, "manifest.json")
@@ -483,11 +596,15 @@ pub fn load_snapshot(
             .List { items } => {
                 for i in 0..items.len() {
                     let item = items[i]
-                    let p = if item.get_view("path") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let raw_p = if item.get_view("path") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let p = zpkg.template.validate_rel_path(raw_p)?
                     let is_bin = if item.get_view("is_binary") is .Some(v) { v.as_bool() ?? false } else { false }
                     let is_exec = if item.get_view("executable") is .Some(v) { v.as_bool() ?? false } else { false }
                     let mode_s = if item.get_view("mode") is .Some(v) { v.as_str() ?? "replace" } else { "replace" }
                     let blob = if item.get_view("blob") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    if !is_safe_blob_filename(blob) {
+                        fail zpkg.error.ZpkgError.PathTraversal { path: "snapshot blob '$blob'" }
+                    }
                     let mode = match try zpkg.manifest.parse_merge_mode(mode_s) {
                         .Ok(m) => m,
                         .Err(_) => zpkg.manifest.MergeMode.Replace,

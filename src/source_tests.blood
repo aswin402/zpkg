@@ -183,3 +183,33 @@ test "cache clean prunes repos by default and spares active project snapshot" {
         assert load_snapshot(cfg, snap_orphan)?.is_none()
     }
 }
+
+test "load_snapshot rejects invalid digest hex, escaping blob, and escaping file path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_snap_sec_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+
+        // Traversal digest must fail
+        assert (try load_snapshot(cfg, "blake3:../../etc")).is_err()
+
+        // Craft a valid-hex snapshot dir with an escaping blob reference
+        let hex1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sdir1 = std.path.join(cfg.snapshots_dir(), hex1)
+        std.sys.Fs.make_dir_all(std.path.join(sdir1, "blobs"))?
+        std.sys.Fs.write_atomic(std.path.join(sdir1, "secret.txt"), std.bytes.of_str("secret").view_of())?
+        let bad_blob_m = r#"{"files": [{"path": "ok.txt", "is_binary": false, "executable": false, "mode": "replace", "blob": "../secret.txt"}]}"#
+        std.sys.Fs.write_atomic(std.path.join(sdir1, "manifest.json"), std.bytes.of_str(bad_blob_m).view_of())?
+        assert (try load_snapshot(cfg, "blake3:$hex1")).is_err()
+
+        // Craft a valid-hex snapshot dir with an escaping output path
+        let hex2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let sdir2 = std.path.join(cfg.snapshots_dir(), hex2)
+        std.sys.Fs.make_dir_all(std.path.join(sdir2, "blobs"))?
+        std.sys.Fs.write_atomic(std.path.join(sdir2, "blobs/0.bin"), std.bytes.of_str("evil").view_of())?
+        let bad_path_m = r#"{"files": [{"path": "../../evil.txt", "is_binary": false, "executable": false, "mode": "replace", "blob": "0.bin"}]}"#
+        std.sys.Fs.write_atomic(std.path.join(sdir2, "manifest.json"), std.bytes.of_str(bad_path_m).view_of())?
+        assert (try load_snapshot(cfg, "blake3:$hex2")).is_err()
+    }
+}

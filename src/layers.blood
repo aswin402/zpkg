@@ -161,8 +161,83 @@ pub fn validate_var_value(vdef: zpkg.manifest.VarDef, val: str) fails { zpkg.err
     }
 }
 
+priv fn check_no_symlink_segments(base_dir: str, rel_subpath: str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    if rel_subpath.is_empty() || rel_subpath == "." {
+        return
+    }
+    let cur = base_dir.clone()
+    let parts = rel_subpath.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        cur = std.path.join(cur, seg)
+        if (try std.sys.Fs.stat(cur)) is .Ok(st) {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: cur }
+            }
+        }
+    }
+}
+
+priv fn read_prompt_line() -> Option<str> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(1)
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in_max(mut chunk, 1) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 {
+            if line.is_empty() {
+                return .None
+            }
+            break
+        }
+        let b = chunk.view_of()[0]
+        if b == 10u8 {
+            break
+        }
+        if b != 13u8 {
+            line.push_byte(b)
+        }
+    }
+    .Some(std.text.from_utf8_lossy(line.view_of()))
+}
+
+priv fn prompt_var_stdio(scope: str, vdef: zpkg.manifest.VarDef) -> Option<str> needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) {
+        return .None
+    }
+    let label = if scope.is_empty() { vdef.prompt.clone() } else { "[$scope] ${vdef.prompt}" }
+    let hint = match vdef.var_type {
+        .Choice => {
+            let opts = std.text.join(vdef.options, "/")
+            if vdef.default_val is .Some(d) { " ($opts) [$d]" } else { " ($opts)" }
+        }
+        .Bool => {
+            if vdef.default_val is .Some(d) { " (true/false) [$d]" } else { " (true/false)" }
+        }
+        .Str => {
+            if vdef.default_val is .Some(d) { " [$d]" } else { "" }
+        }
+    }
+    std.sys.Stdio.eprintln("$label$hint: ")
+    if read_prompt_line() is .Some(raw) {
+        let t = raw.trim()
+        if t.is_empty() {
+            return vdef.default_val.clone()
+        }
+        return .Some(t)
+    }
+    vdef.default_val.clone()
+}
+
 pub fn load_stack_manifest(stack_dir: str) -> zpkg.manifest.StackManifest needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let mpath = std.path.join(stack_dir, "stack.toml")
+    if (try std.sys.Fs.stat(mpath)) is .Ok(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail zpkg.error.ZpkgError.SymlinkRejected { path: mpath }
+        }
+    }
     let raw = std.sys.Fs.read(mpath) catch {
         e => fail zpkg.error.io_err("read stack.toml at '$mpath'", e)
     }
@@ -178,7 +253,8 @@ priv fn resolve_vars_for_stack(
     passed_vars: std.OrderedMap<str, str>,
     cli_vars: std.OrderedMap<str, str>,
     prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
-) -> std.OrderedMap<str, str> fails { zpkg.error.ZpkgError } {
+    interactive: bool,
+) -> std.OrderedMap<str, str> needs { std.sys.Stdio } fails { zpkg.error.ZpkgError } {
     let resolved = std.OrderedMap.new<str, str>()
     // Carry any undeclared cli_vars or passed_vars that don't have a scope dot
     passed_vars.for_each { k, v =>
@@ -198,12 +274,19 @@ priv fn resolve_vars_for_stack(
             .Some(v)
         } else if prompt_fn(scope_prefix, vdef) is .Some(v) {
             .Some(v)
+        } else if interactive {
+            prompt_var_stdio(scope_prefix, vdef)
+        } else {
+            .None
+        }
+        let val_with_def: Option<str> = if val_opt is .Some(v) {
+            .Some(v)
         } else if vdef.default_val is .Some(d) {
             .Some(d.clone())
         } else {
             .None
         }
-        let final_val = match val_opt {
+        let final_val = match val_with_def {
             .Some(v) => v,
             .None => {
                 if vdef.required {
@@ -345,7 +428,9 @@ priv fn render_stack_template_into(
     vars: std.OrderedMap<str, str>,
     mut files: std.OrderedMap<str, VirtualFile>,
 ) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
-    let tmpl_dir = std.path.join(resolved.stack_dir, manifest.template.root)
+    let safe_root = zpkg.source_parse.validate_contained_relpath(manifest.template.root, true, "${manifest.name} [template].root")?
+    check_no_symlink_segments(resolved.stack_dir, safe_root)?
+    let tmpl_dir = if safe_root == "." { resolved.stack_dir.clone() } else { std.path.join(resolved.stack_dir, safe_root) }
     let has_tmpl = std.sys.Fs.exists(tmpl_dir) catch { std.sys.IoError { .. } => false }
     if !has_tmpl {
         return
@@ -430,6 +515,7 @@ priv fn resolve_layer_node(
     cli_vars: std.OrderedMap<str, str>,
     pinned_revs: std.OrderedMap<str, str>,
     prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
+    interactive: bool,
     cfg: zpkg.config.GlobalConfig,
     offline: bool,
     mut active_stack: Vec<(str, str)>,
@@ -438,7 +524,7 @@ priv fn resolve_layer_node(
     mut out_files: std.OrderedMap<str, VirtualFile>,
     mut out_installs: Vec<PlannedInstall>,
     mut out_hooks: Vec<PlannedHook>,
-) -> (zpkg.manifest.StackManifest, std.OrderedMap<str, str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+) -> (zpkg.manifest.StackManifest, std.OrderedMap<str, str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
     let manifest = load_stack_manifest(resolved.stack_dir)?
     let node_key = "${resolved.canonical_source}::${resolved.subdir}"
     let node_label = if scope_alias.is_empty() { manifest.name.clone() } else { scope_alias.clone() }
@@ -461,7 +547,7 @@ priv fn resolve_layer_node(
     }
 
     active_stack.push((node_key.clone(), node_label.clone()))
-    let vars = resolve_vars_for_stack(manifest, scope_alias, passed_vars, cli_vars, prompt_fn)?
+    let vars = resolve_vars_for_stack(manifest, scope_alias, passed_vars, cli_vars, prompt_fn, interactive)?
 
     // Resolve and apply declared child layers first (post-order DFS)
     let home_env = std.sys.Env.var("HOME")
@@ -477,11 +563,23 @@ priv fn resolve_layer_node(
         let is_rel = child_raw.starts_with("./") || child_raw.starts_with("../") || child_raw == "." || child_raw == ".."
         let child_spec = zpkg.source_parse.resolve_child_source(p_spec, resolved.stack_dir, child_raw, home_env)?
 
-        // Optional pinned revision override (used when reconstructing Base tree in drift)
+        // Optional pinned revision override (matches alias, raw source, canonical source, or normalized git URL)
         let pin_id = if !lref.alias.is_empty() { lref.alias.clone() } else { child_raw.clone() }
         let effective_spec = match child_spec {
             .Git { url, subdir, ref_name } => {
-                if pinned_revs.get_cloned(pin_id) is .Some(prev) {
+                let canon_key = if subdir.is_empty() { url.clone() } else { "$url//$subdir" }
+                let norm_u = zpkg.source_parse.normalize_git_url(url)
+                let norm_key = if subdir.is_empty() { norm_u } else { "$norm_u//$subdir" }
+                let pinned_hit: Option<str> = if pinned_revs.get_cloned(pin_id) is .Some(v) {
+                    .Some(v)
+                } else if pinned_revs.get_cloned(canon_key) is .Some(v) {
+                    .Some(v)
+                } else if pinned_revs.get_cloned(norm_key) is .Some(v) {
+                    .Some(v)
+                } else {
+                    .None
+                }
+                if pinned_hit is .Some(prev) {
                     if !prev.is_empty() {
                         zpkg.source_parse.SourceSpec.Git { url, subdir, ref_name: prev }
                     } else {
@@ -497,6 +595,12 @@ priv fn resolve_layer_node(
         // Resolve child source: relative path inside same git/local stack stays inside the same tree & trust
         let child_resolved = if is_rel && !resolved.is_local {
             let rel_dir = std.path.normalize(std.path.join(resolved.stack_dir, child_raw))
+            if (try std.sys.Fs.stat(rel_dir)) is .Ok(st) {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: rel_dir }
+                }
+            }
+            check_no_symlink_segments(rel_dir, "stack.toml")?
             let has_m = std.sys.Fs.exists(std.path.join(rel_dir, "stack.toml")) catch { std.sys.IoError { .. } => false }
             if !has_m {
                 fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml in relative layer '$child_raw' ('$rel_dir')" }
@@ -557,6 +661,7 @@ priv fn resolve_layer_node(
             cli_vars,
             pinned_revs,
             prompt_fn,
+            interactive,
             cfg,
             offline,
             mut active_stack,
@@ -625,14 +730,14 @@ priv fn resolve_layer_node(
     (manifest, vars)
 }
 
-pub fn compose_stack_pinned(
+pub fn compose_stack_interactive(
     resolved: zpkg.source.ResolvedSource,
     cli_vars: std.OrderedMap<str, str>,
     pinned_revs: std.OrderedMap<str, str>,
-    prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
+    interactive: bool,
     cfg: zpkg.config.GlobalConfig,
     offline: bool,
-) -> ComposedStack needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+) -> ComposedStack needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
     let active: Vec<(str, str)> = []
     let visited = Set.new<str>()
     let out_layers: Vec<zpkg.manifest.AppliedLayer> = []
@@ -647,7 +752,8 @@ pub fn compose_stack_pinned(
         std.OrderedMap.new<str, str>(),
         cli_vars,
         pinned_revs,
-        prompt_fn,
+        { _, _ => .None },
+        interactive,
         cfg,
         offline,
         mut active,
@@ -666,6 +772,53 @@ pub fn compose_stack_pinned(
         files: out_files,
         installs: out_installs,
         hooks: out_hooks,
+    }
+}
+
+pub fn compose_stack_pinned(
+    resolved: zpkg.source.ResolvedSource,
+    cli_vars: std.OrderedMap<str, str>,
+    pinned_revs: std.OrderedMap<str, str>,
+    prompt_fn: (str, zpkg.manifest.VarDef) -> Option<str>,
+    cfg: zpkg.config.GlobalConfig,
+    offline: bool,
+) -> ComposedStack needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { zpkg.error.ZpkgError } {
+    let active: Vec<(str, str)> = []
+    let visited = Set.new<str>()
+    let out_layers: Vec<zpkg.manifest.AppliedLayer> = []
+    let out_files = std.OrderedMap.new<str, VirtualFile>()
+    let out_installs: Vec<PlannedInstall> = []
+    let out_hooks: Vec<PlannedHook> = []
+
+    provide { std.sys.Stdio.Null } {
+        let (root_manifest, root_answers) = resolve_layer_node(
+            resolved,
+            true,
+            "",
+            std.OrderedMap.new<str, str>(),
+            cli_vars,
+            pinned_revs,
+            prompt_fn,
+            false,
+            cfg,
+            offline,
+            mut active,
+            mut visited,
+            mut out_layers,
+            mut out_files,
+            mut out_installs,
+            mut out_hooks,
+        )?
+
+        return ComposedStack {
+            root_manifest,
+            root_resolved: resolved.clone(),
+            root_answers,
+            layers: out_layers,
+            files: out_files,
+            installs: out_installs,
+            hooks: out_hooks,
+        }
     }
 }
 
