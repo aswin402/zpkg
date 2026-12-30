@@ -1,0 +1,668 @@
+namespace zpkg.manifest
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StackKind {
+    Project,
+    Layer,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum VarType {
+    Str,
+    Bool,
+    Choice,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MergeMode {
+    Replace,
+    Append,
+    JsonMerge,
+    SkipIfExists,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HookPhase {
+    PreCreate,
+    PostCreate,
+    PreApply,
+    PostApply,
+    PostUpdate,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LayerRef {
+    pub source: str,
+    pub alias: str,
+    pub when_expr: str,
+    pub vars: std.OrderedMap<str, str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct VarDef {
+    pub name: str,
+    pub var_type: VarType,
+    pub prompt: str,
+    pub default_val: Option<str>,
+    pub required: bool,
+    pub options: Vec<str>,
+    pub validate: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TemplateConfig {
+    pub root: str,
+    pub skip: Vec<str>,
+    pub exclude: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileRule {
+    pub glob: str,
+    pub when_expr: str,
+    pub merge: Option<MergeMode>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InstallCandidate {
+    pub bin: str,
+    pub cmd: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InstallStep {
+    pub name: str,
+    pub command: str,
+    pub candidates: Vec<InstallCandidate>,
+    pub when_file: str,
+    pub when_expr: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HookDef {
+    pub phase: HookPhase,
+    pub name: str,
+    pub command: str,
+    pub when_expr: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StackManifest {
+    pub name: str,
+    pub version: str,
+    pub kind: StackKind,
+    pub description: str,
+    pub categories: Vec<str>,
+    pub layers: Vec<LayerRef>,
+    pub vars: Vec<VarDef>,
+    pub template: TemplateConfig,
+    pub files: Vec<FileRule>,
+    pub install: Vec<InstallStep>,
+    pub hooks: Vec<HookDef>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CatalogEntry {
+    pub name: str,
+    pub kind: StackKind,
+    pub description: str,
+    pub categories: Vec<str>,
+    pub source: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TapCatalog {
+    pub name: str,
+    pub description: str,
+    pub stacks: Vec<CatalogEntry>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TrackedFile {
+    pub hash: str,
+    pub mode: MergeMode,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AppliedLayer {
+    pub id: str,
+    pub source: str,
+    pub ref_name: str,
+    pub rev: str,
+    pub stack_version: str,
+    pub answers: std.OrderedMap<str, str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AppliedEntry {
+    pub id: str,
+    pub kind: StackKind,
+    pub source: str,
+    pub tap: str,
+    pub ref_name: str,
+    pub rev: str,
+    pub subdir: str,
+    pub stack_version: str,
+    pub base_snapshot: str,
+    pub answers: std.OrderedMap<str, str>,
+    pub layers: Vec<AppliedLayer>,
+    pub files: std.OrderedMap<str, TrackedFile>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProjectLock {
+    pub schema_version: u64,
+    pub project_name: str,
+    pub applied: Vec<AppliedEntry>,
+}
+
+pub fn stack_kind_str(k: StackKind) -> str {
+    match k {
+        .Project => "project",
+        .Layer => "layer",
+    }
+}
+
+pub fn parse_stack_kind(s: str, path: str) -> StackKind fails { zpkg.error.ZpkgError } {
+    if s == "project" || s.is_empty() {
+        return StackKind.Project
+    }
+    if s == "layer" {
+        return StackKind.Layer
+    }
+    fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "unknown kind '$s' (expected 'project' or 'layer')" }
+}
+
+pub fn merge_mode_str(m: MergeMode) -> str {
+    match m {
+        .Replace => "replace",
+        .Append => "append",
+        .JsonMerge => "json_merge",
+        .SkipIfExists => "skip_if_exists",
+    }
+}
+
+pub fn parse_merge_mode(s: str) -> MergeMode fails { zpkg.error.ZpkgError } {
+    if s == "replace" {
+        return MergeMode.Replace
+    }
+    if s == "append" {
+        return MergeMode.Append
+    }
+    if s == "json_merge" {
+        return MergeMode.JsonMerge
+    }
+    if s == "skip_if_exists" {
+        return MergeMode.SkipIfExists
+    }
+    fail zpkg.error.ZpkgError.InvalidManifest { path: "", msg: "unknown merge mode '$s'" }
+}
+
+pub fn hook_phase_str(p: HookPhase) -> str {
+    match p {
+        .PreCreate => "pre_create",
+        .PostCreate => "post_create",
+        .PreApply => "pre_apply",
+        .PostApply => "post_apply",
+        .PostUpdate => "post_update",
+    }
+}
+
+priv fn parse_hook_phase(s: str, path: str) -> HookPhase fails { zpkg.error.ZpkgError } {
+    if s == "pre_create" {
+        return HookPhase.PreCreate
+    }
+    if s == "post_create" {
+        return HookPhase.PostCreate
+    }
+    if s == "pre_apply" {
+        return HookPhase.PreApply
+    }
+    if s == "post_apply" {
+        return HookPhase.PostApply
+    }
+    if s == "post_update" {
+        return HookPhase.PostUpdate
+    }
+    fail zpkg.error.ZpkgError.InvalidManifest {
+        path: path.clone(),
+        msg: "unknown hook phase '$s' (expected pre_create, post_create, pre_apply, post_apply, or post_update)",
+    }
+}
+
+priv fn parse_var_type(s: str, path: str) -> VarType fails { zpkg.error.ZpkgError } {
+    if s == "string" || s.is_empty() {
+        return VarType.Str
+    }
+    if s == "bool" {
+        return VarType.Bool
+    }
+    if s == "choice" {
+        return VarType.Choice
+    }
+    fail zpkg.error.ZpkgError.InvalidManifest {
+        path: path.clone(),
+        msg: "unknown var type '$s' (expected string, bool, or choice)",
+    }
+}
+
+priv fn read_str_list(v: toml.Value, key: str, path: str) -> Vec<str> fails { zpkg.error.ZpkgError } {
+    let out: Vec<str> = []
+    if v.get_array(key) is .Some(items) {
+        for item in items {
+            match item {
+                .Str { v: s } => out.push(s.clone()),
+                _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "expected string items in '$key'" },
+            }
+        }
+    }
+    out
+}
+
+priv fn toml_scalar_to_str(v: toml.Value, path: str, field: str) -> str fails { zpkg.error.ZpkgError } {
+    match v {
+        .Str { v: s } => s.clone(),
+        .Bool { v: b } => if b { "true" } else { "false" },
+        .Int { v: n } => "$n",
+        .Float { v: f } => "$f",
+        _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "expected scalar value for '$field'" },
+    }
+}
+
+pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpkg.error.ZpkgError } {
+    let doc = toml.parse(text) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "$e" }
+    }
+    let name = (doc.get_str("name") ?? "").trim()
+    if name.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "missing required 'name'" }
+    }
+    let version = (doc.get_str("version") ?? "").trim()
+    if version.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "missing required 'version'" }
+    }
+    let _ = semver.Version.parse(version) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid semver version '$version': $e" }
+    }
+    let kind = parse_stack_kind(doc.get_str("kind") ?? "project", path_label)?
+    let description = doc.get_str("description") ?? ""
+    let categories = read_str_list(doc, "categories", path_label)?
+
+    // [[layers]]
+    let layers: Vec<LayerRef> = []
+    if doc.get_array("layers") is .Some(layer_items) {
+        for item in layer_items {
+            let source = (item.get_str("source") ?? "").trim()
+            if source.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[layers]] entry missing 'source'" }
+            }
+            let alias = (item.get_str("alias") ?? "").trim()
+            let when_expr = (item.get_str("when") ?? "").trim()
+            let lvars = std.OrderedMap.new<str, str>()
+            if item.get_table("vars") is .Some(vtbl) {
+                match vtbl {
+                    .Table { entries } => {
+                        for entry in entries {
+                            let val_str = toml_scalar_to_str(entry.value, path_label, "layers.vars.${entry.key}")?
+                            lvars.insert(entry.key.clone(), move val_str)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            layers.push(LayerRef { source, alias, when_expr, vars: move lvars })
+        }
+    }
+
+    // [[vars]]
+    let vars: Vec<VarDef> = []
+    if doc.get_array("vars") is .Some(var_items) {
+        for item in var_items {
+            let vname = (item.get_str("name") ?? "").trim()
+            if vname.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[vars]] entry missing 'name'" }
+            }
+            let vtype = parse_var_type(item.get_str("type") ?? "string", path_label)?
+            let prompt = item.get_str("prompt") ?? vname.clone()
+            let required = item.get_bool("required") ?? false
+            let options = read_str_list(item, "options", path_label)?
+            if vtype == VarType.Choice && options.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path: path_label.clone(),
+                    msg: "choice variable '$vname' must declare non-empty 'options'",
+                }
+            }
+            let default_val: Option<str> = if item.get("default") is .Some(dv) {
+                let ds = toml_scalar_to_str(dv, path_label, "vars.$vname.default")?
+                .Some(ds)
+            } else {
+                .None
+            }
+            let validate = (item.get_str("validate") ?? "").trim()
+            if !validate.is_empty() {
+                let _ = regex.Matcher.compile(validate, regex.CompileOptions {}) catch {
+                    e => fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: path_label.clone(),
+                        msg: "invalid regex in vars.$vname.validate ('$validate'): $e",
+                    }
+                }
+            }
+            vars.push(VarDef {
+                name: vname,
+                var_type: vtype,
+                prompt,
+                default_val,
+                required,
+                options,
+                validate,
+            })
+        }
+    }
+
+    // [template]
+    let tmpl_root = "template"
+    let tmpl_skip: Vec<str> = []
+    let tmpl_exclude: Vec<str> = []
+    if doc.get_table("template") is .Some(ttbl) {
+        let r = (ttbl.get_str("root") ?? "template").trim()
+        if !r.is_empty() {
+            tmpl_root = r
+        }
+        tmpl_skip = read_str_list(ttbl, "skip", path_label)?
+        tmpl_exclude = read_str_list(ttbl, "exclude", path_label)?
+    }
+
+    // [[files]]
+    let files: Vec<FileRule> = []
+    if doc.get_array("files") is .Some(file_items) {
+        for item in file_items {
+            let g = (item.get_str("glob") ?? "").trim()
+            if g.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[files]] entry missing 'glob'" }
+            }
+            let when_expr = (item.get_str("when") ?? "").trim()
+            let merge: Option<MergeMode> = if item.get_str("merge") is .Some(ms) {
+                let m = parse_merge_mode(ms) catch {
+                    _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid merge mode '$ms' for file rule '$g'" }
+                }
+                .Some(m)
+            } else {
+                .None
+            }
+            files.push(FileRule { glob: g, when_expr, merge })
+        }
+    }
+
+    // [[install]]
+    let installs: Vec<InstallStep> = []
+    if doc.get_array("install") is .Some(inst_items) {
+        for item in inst_items {
+            let iname = item.get_str("name") ?? "install"
+            let command = (item.get_str("command") ?? "").trim()
+            let when_file = (item.get_str("when_file") ?? "").trim()
+            let when_expr = (item.get_str("when") ?? "").trim()
+            let candidates: Vec<InstallCandidate> = []
+            if item.get_array("candidates") is .Some(cands) {
+                for cand in cands {
+                    let bin = (cand.get_str("bin") ?? "").trim()
+                    let cmd = (cand.get_str("cmd") ?? "").trim()
+                    if bin.is_empty() || cmd.is_empty() {
+                        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "install candidate requires 'bin' and 'cmd'" }
+                    }
+                    candidates.push(InstallCandidate { bin, cmd })
+                }
+            }
+            if command.is_empty() && candidates.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[install]] entry '$iname' requires 'command' or 'candidates'" }
+            }
+            installs.push(InstallStep { name: iname, command, candidates, when_file, when_expr })
+        }
+    }
+
+    // [[hooks]]
+    let hooks: Vec<HookDef> = []
+    if doc.get_array("hooks") is .Some(hook_items) {
+        for item in hook_items {
+            let phase_str = (item.get_str("phase") ?? "").trim()
+            let phase = parse_hook_phase(phase_str, path_label)?
+            let command = (item.get_str("command") ?? "").trim()
+            if command.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[hooks]] entry missing 'command'" }
+            }
+            let hname = item.get_str("name") ?? command.clone()
+            let when_expr = (item.get_str("when") ?? "").trim()
+            hooks.push(HookDef { phase, name: hname, command, when_expr })
+        }
+    }
+
+    StackManifest {
+        name,
+        version,
+        kind,
+        description,
+        categories,
+        layers,
+        vars,
+        template: TemplateConfig { root: tmpl_root, skip: tmpl_skip, exclude: tmpl_exclude },
+        files,
+        install: installs,
+        hooks,
+    }
+}
+
+pub fn parse_catalog_toml(text: str, path_label: str) -> TapCatalog fails { zpkg.error.ZpkgError } {
+    let doc = toml.parse(text) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "$e" }
+    }
+    let name = (doc.get_str("name") ?? "").trim()
+    if name.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "catalog.toml missing required 'name'" }
+    }
+    let description = doc.get_str("description") ?? ""
+    let stacks: Vec<CatalogEntry> = []
+    if doc.get_array("stacks") is .Some(items) {
+        for item in items {
+            let sname = (item.get_str("name") ?? "").trim()
+            let source = (item.get_str("source") ?? "").trim()
+            if sname.is_empty() || source.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[stacks]] entry requires 'name' and 'source'" }
+            }
+            let kind = parse_stack_kind(item.get_str("kind") ?? "project", path_label)?
+            let desc = item.get_str("description") ?? ""
+            let categories = read_str_list(item, "categories", path_label)?
+            stacks.push(CatalogEntry { name: sname, kind, description: desc, categories, source })
+        }
+    }
+    TapCatalog { name, description, stacks }
+}
+
+priv fn json_get_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        v.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn json_read_str_map(v: std.json.Value) -> std.OrderedMap<str, str> {
+    let m = std.OrderedMap.new<str, str>()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let val_str = values[i].as_str() ?? ""
+                m.insert(keys[i].clone(), move val_str)
+            }
+        }
+        _ => {}
+    }
+    m
+}
+
+pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpkg.error.ZpkgError } {
+    let root = std.json.Value.parse(text) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid JSON: $e" }
+    }
+    let schema_ver = if root.get_view("schema_version") is .Some(sv) {
+        sv.as_u64() ?? 0u64
+    } else {
+        0u64
+    }
+    if schema_ver != 1u64 {
+        fail zpkg.error.ZpkgError.InvalidManifest {
+            path: path_label.clone(),
+            msg: "unsupported zpkg.json schema_version $schema_ver (expected 1)",
+        }
+    }
+    let project_name = if root.get_view("project") is .Some(proj) {
+        json_get_str(proj, "name")
+    } else {
+        ""
+    }
+    let applied: Vec<AppliedEntry> = []
+    if root.get_view("applied") is .Some(arr) {
+        match arr {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items[i]
+                    let id = json_get_str(item, "id")
+                    if id.is_empty() {
+                        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "applied[$i] missing 'id'" }
+                    }
+                    let kind = parse_stack_kind(json_get_str(item, "kind"), path_label)?
+                    let source = json_get_str(item, "source")
+                    let tap = json_get_str(item, "tap")
+                    let ref_name = json_get_str(item, "ref")
+                    let rev = json_get_str(item, "rev")
+                    let subdir = json_get_str(item, "subdir")
+                    let stack_version = json_get_str(item, "stack_version")
+                    let base_snapshot = json_get_str(item, "base_snapshot")
+                    let answers = if item.get_view("answers") is .Some(av) {
+                        json_read_str_map(av)
+                    } else {
+                        std.OrderedMap.new<str, str>()
+                    }
+                    let layers: Vec<AppliedLayer> = []
+                    if item.get_view("layers") is .Some(lv) {
+                        match lv {
+                            .List { items: litems } => {
+                                for li in 0..litems.len() {
+                                    let l = litems[li]
+                                    let lans = if l.get_view("answers") is .Some(la) {
+                                        json_read_str_map(la)
+                                    } else {
+                                        std.OrderedMap.new<str, str>()
+                                    }
+                                    layers.push(AppliedLayer {
+                                        id: json_get_str(l, "id"),
+                                        source: json_get_str(l, "source"),
+                                        ref_name: json_get_str(l, "ref"),
+                                        rev: json_get_str(l, "rev"),
+                                        stack_version: json_get_str(l, "stack_version"),
+                                        answers: move lans,
+                                    })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let files = std.OrderedMap.new<str, TrackedFile>()
+                    if item.get_view("files") is .Some(fv) {
+                        match fv {
+                            .Object { keys: fkeys, values: fvals } => {
+                                for fi in 0..fkeys.len() {
+                                    let fobj = fvals[fi]
+                                    let hash = json_get_str(fobj, "hash")
+                                    let mode_s = json_get_str(fobj, "mode")
+                                    let mode = if mode_s.is_empty() {
+                                        MergeMode.Replace
+                                    } else {
+                                        parse_merge_mode(mode_s) catch {
+                                            _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid file mode '$mode_s'" }
+                                        }
+                                    }
+                                    files.insert(fkeys[fi].clone(), TrackedFile { hash, mode })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    applied.push(AppliedEntry {
+                        id,
+                        kind,
+                        source,
+                        tap,
+                        ref_name,
+                        rev,
+                        subdir,
+                        stack_version,
+                        base_snapshot,
+                        answers: move answers,
+                        layers,
+                        files: move files,
+                    })
+                }
+            }
+            _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "'applied' must be an array" },
+        }
+    }
+    ProjectLock { schema_version: schema_ver, project_name, applied }
+}
+
+priv fn write_str_map_json(mut w: std.json.Writer, m: std.OrderedMap<str, str>) {
+    w.object { mut w =>
+        m.for_each { k, v =>
+            w.field_str(k, v)
+        }
+    }
+}
+
+pub fn encode_project_lock(lock: ProjectLock) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("schema_version", lock.schema_version)
+        w.field_object("project") { mut w =>
+            w.field_str("name", lock.project_name)
+        }
+        w.field_array("applied") { mut w =>
+            for entry in lock.applied {
+                w.object { mut w =>
+                    w.field_str("id", entry.id)
+                    w.field_str("kind", stack_kind_str(entry.kind))
+                    w.field_str("source", entry.source)
+                    w.field_str("tap", entry.tap)
+                    w.field_str("ref", entry.ref_name)
+                    w.field_str("rev", entry.rev)
+                    w.field_str("subdir", entry.subdir)
+                    w.field_str("stack_version", entry.stack_version)
+                    w.field_str("base_snapshot", entry.base_snapshot)
+                    w.key("answers")
+                    write_str_map_json(mut w, entry.answers)
+                    w.field_array("layers") { mut w =>
+                        for layer in entry.layers {
+                            w.object { mut w =>
+                                w.field_str("id", layer.id)
+                                w.field_str("source", layer.source)
+                                w.field_str("ref", layer.ref_name)
+                                w.field_str("rev", layer.rev)
+                                w.field_str("stack_version", layer.stack_version)
+                                w.key("answers")
+                                write_str_map_json(mut w, layer.answers)
+                            }
+                        }
+                    }
+                    w.field_object("files") { mut w =>
+                        entry.files.for_each { fpath, tf =>
+                            w.field_object(fpath) { mut w =>
+                                w.field_str("hash", tf.hash)
+                                w.field_str("mode", merge_mode_str(tf.mode))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let compact = w.finish()
+    let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+    "$pretty\n"
+}

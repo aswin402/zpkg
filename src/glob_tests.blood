@@ -1,0 +1,31 @@
+namespace zpkg.glob
+
+test "glob single star stays within path segment" {
+    assert matches_glob("*.png", "logo.png")
+    assert !matches_glob("*.png", "assets/logo.png")
+    assert matches_glob("assets/*", "assets/logo.png")
+    assert !matches_glob("assets/*", "assets/sub/logo.png")
+}
+
+test "glob double star crosses zero or more segments" {
+    assert matches_glob("assets/**", "assets/logo.png")
+    assert matches_glob("assets/**", "assets/sub/deep/logo.png")
+    assert !matches_glob("assets/**", "other/logo.png")
+    assert matches_glob("**/*.toml", "stack.toml")
+    assert matches_glob("**/*.toml", "a/b/stack.toml")
+    assert matches_glob("a/**/z.txt", "a/z.txt")
+    assert matches_glob("a/**/z.txt", "a/b/c/z.txt")
+}
+
+test "glob question mark matches single non-slash char" {
+    assert matches_glob("a?c", "abc")
+    assert !matches_glob("a?c", "a/c")
+    assert !matches_glob("a?c", "ac")
+}
+
+test "matches_any returns true when any pattern hits" {
+    let pats: Vec<str> = ["*.png", "assets/**", ".DS_Store"]
+    assert matches_any(pats.view_of(), "assets/icons/app.svg")
+    assert matches_any(pats.view_of(), ".DS_Store")
+    assert !matches_any(pats.view_of(), "src/main.blood")
+}

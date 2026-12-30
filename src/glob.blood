@@ -1,0 +1,76 @@
+namespace zpkg.glob
+
+priv fn match_segment_at(pat: [u8], pi: u64, text: [u8], ti: u64) -> bool {
+    let p = pi
+    let t = ti
+    let star_p: u64 = pat.len() + 1
+    let star_t: u64 = 0
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == 63u8 || pat[p] == text[t]) {
+            p += 1
+            t += 1
+        } else if p < pat.len() && pat[p] == 42u8 {
+            star_p = p
+            star_t = t
+            p += 1
+        } else if star_p <= pat.len() {
+            p = star_p + 1
+            star_t += 1
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat[p] == 42u8 {
+        p += 1
+    }
+    p == pat.len()
+}
+
+priv fn match_segment(pat: str, text: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let tb = std.bytes.of_str(text)
+    match_segment_at(pb.view_of(), 0, tb.view_of(), 0)
+}
+
+priv fn match_parts(pats: [str], pi: u64, segs: [str], si: u64) -> bool {
+    if pi == pats.len() {
+        return si == segs.len()
+    }
+    if pats[pi] == "**" {
+        // Match 0 or more segments
+        if match_parts(pats, pi + 1, segs, si) {
+            return true
+        }
+        if si < segs.len() {
+            return match_parts(pats, pi, segs, si + 1)
+        }
+        return false
+    }
+    if si == segs.len() {
+        return false
+    }
+    if match_segment(pats[pi], segs[si]) {
+        return match_parts(pats, pi + 1, segs, si + 1)
+    }
+    false
+}
+
+pub fn matches_glob(pattern: str, path: str) -> bool {
+    let pat_clean = pattern.trim()
+    if pat_clean.is_empty() {
+        return false
+    }
+    let pats = pat_clean.split("/")
+    let segs = path.split("/")
+    match_parts(pats.view_of(), 0, segs.view_of(), 0)
+}
+
+pub fn matches_any(patterns: [str], path: str) -> bool {
+    for pat in patterns {
+        if matches_glob(pat, path) {
+            return true
+        }
+    }
+    false
+}

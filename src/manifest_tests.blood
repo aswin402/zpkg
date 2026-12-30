@@ -1,0 +1,215 @@
+namespace zpkg.manifest
+
+test "parses full stack.toml with layers, vars, files, install, hooks" {
+    let raw = """
+name = "blood-cli"
+version = "0.2.0"
+kind = "project"
+description = "Native Blood CLI starter"
+categories = ["blood", "cli"]
+
+[[layers]]
+source = "./layers/git-hygiene"
+alias = "git-hygiene"
+when = "use_git"
+[layers.vars]
+license = "{{ license }}"
+
+[[vars]]
+name = "project_name"
+type = "string"
+prompt = "Project name"
+default = "my-app"
+required = true
+validate = "^[a-z][a-z0-9_-]*$"
+
+[[vars]]
+name = "license"
+type = "choice"
+prompt = "License"
+options = ["MIT", "Apache-2.0"]
+default = "MIT"
+
+[[vars]]
+name = "use_git"
+type = "bool"
+prompt = "Init git?"
+default = true
+
+[template]
+skip = ["assets/**"]
+exclude = [".DS_Store"]
+
+[[files]]
+glob = "package.json"
+merge = "json_merge"
+
+[[files]]
+glob = ".github/**"
+when = "use_git"
+
+[[install]]
+name = "Install deps"
+when_file = "package.json"
+candidates = [
+    { bin = "bun", cmd = "bun install" },
+    { bin = "npm", cmd = "npm install" },
+]
+
+[[hooks]]
+phase = "post_create"
+name = "Init git"
+command = "git init"
+when = "use_git"
+"""
+    let m = parse_stack_toml(raw, "stack.toml")?
+    assert m.name == "blood-cli"
+    assert m.version == "0.2.0"
+    assert m.kind == StackKind.Project
+    assert m.categories.len() == 2
+    assert m.layers.len() == 1
+    assert m.layers[0].alias == "git-hygiene"
+    assert m.layers[0].vars.get("license")? == "{{ license }}"
+    assert m.vars.len() == 3
+    assert m.vars[0].var_type == VarType.Str
+    assert m.vars[1].var_type == VarType.Choice
+    assert m.vars[1].options.len() == 2
+    assert m.vars[2].var_type == VarType.Bool
+    assert m.vars[2].default_val == .Some("true")
+    assert m.template.root == "template"
+    assert m.template.skip.len() == 1
+    assert m.files.len() == 2
+    assert m.files[0].merge == .Some(MergeMode.JsonMerge)
+    assert m.install.len() == 1
+    assert m.install[0].candidates.len() == 2
+    assert m.install[0].candidates[0].bin == "bun"
+    assert m.hooks.len() == 1
+    assert m.hooks[0].phase == HookPhase.PostCreate
+}
+
+test "rejects invalid stack.toml semver, regex, choice options, hook phase, merge mode" {
+    let bad_ver = """
+name = "x"
+version = "not-semver"
+"""
+    assert (try parse_stack_toml(bad_ver, "stack.toml")).is_err()
+
+    let bad_regex = """
+name = "x"
+version = "0.1.0"
+[[vars]]
+name = "p"
+validate = "[unclosed"
+"""
+    assert (try parse_stack_toml(bad_regex, "stack.toml")).is_err()
+
+    let bad_choice = """
+name = "x"
+version = "0.1.0"
+[[vars]]
+name = "c"
+type = "choice"
+"""
+    assert (try parse_stack_toml(bad_choice, "stack.toml")).is_err()
+
+    let bad_phase = """
+name = "x"
+version = "0.1.0"
+[[hooks]]
+phase = "during_lunch"
+command = "echo hi"
+"""
+    assert (try parse_stack_toml(bad_phase, "stack.toml")).is_err()
+
+    let bad_merge = """
+name = "x"
+version = "0.1.0"
+[[files]]
+glob = "*.txt"
+merge = "smash"
+"""
+    assert (try parse_stack_toml(bad_merge, "stack.toml")).is_err()
+}
+
+test "parses catalog.toml" {
+    let raw = """
+name = "my-tap"
+description = "Test catalog"
+
+[[stacks]]
+name = "blood-cli"
+description = "CLI starter"
+categories = ["blood"]
+source = "./stacks/blood-cli"
+
+[[stacks]]
+name = "docker"
+kind = "layer"
+description = "Dockerfile brick"
+source = "./layers/docker"
+"""
+    let cat = parse_catalog_toml(raw, "catalog.toml")?
+    assert cat.name == "my-tap"
+    assert cat.stacks.len() == 2
+    assert cat.stacks[0].kind == StackKind.Project
+    assert cat.stacks[1].kind == StackKind.Layer
+}
+
+test "zpkg.json round-trips ProjectLock deterministically" {
+    let answers = std.OrderedMap.new<str, str>()
+    answers.insert("project_name", "demo")
+    answers.insert("use_git", "true")
+
+    let layer_ans = std.OrderedMap.new<str, str>()
+    layer_ans.insert("license", "MIT")
+
+    let files = std.OrderedMap.new<str, TrackedFile>()
+    files.insert("package.blood", TrackedFile { hash: "blake3:abc", mode: MergeMode.Replace })
+    files.insert("package.json", TrackedFile { hash: "blake3:def", mode: MergeMode.JsonMerge })
+
+    let lock = ProjectLock {
+        schema_version: 1,
+        project_name: "demo",
+        applied: [
+            AppliedEntry {
+                id: "blood-cli",
+                kind: StackKind.Project,
+                source: "gh:org/repo/stacks/blood-cli",
+                tap: "my-tap",
+                ref_name: "v0.1.0",
+                rev: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                subdir: "stacks/blood-cli",
+                stack_version: "0.1.0",
+                base_snapshot: "blake3:1111",
+                answers: move answers,
+                layers: [
+                    AppliedLayer {
+                        id: "git-hygiene",
+                        source: "gh:org/repo/layers/git-hygiene",
+                        ref_name: "",
+                        rev: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                        stack_version: "0.1.0",
+                        answers: move layer_ans,
+                    },
+                ],
+                files: move files,
+            },
+        ],
+    }
+
+    let encoded = encode_project_lock(lock)
+    let decoded = parse_project_lock(encoded, "zpkg.json")?
+    assert decoded.schema_version == 1
+    assert decoded.project_name == "demo"
+    assert decoded.applied.len() == 1
+    assert decoded.applied[0].id == "blood-cli"
+    assert decoded.applied[0].answers.get("project_name")? == "demo"
+    assert decoded.applied[0].layers.len() == 1
+    assert decoded.applied[0].layers[0].id == "git-hygiene"
+    assert decoded.applied[0].files.get("package.json")?.mode == MergeMode.JsonMerge
+}
+
+test "rejects unsupported zpkg.json schema_version" {
+    let raw = r#"{"schema_version": 99, "project": {"name": "x"}, "applied": []}"#
+    assert (try parse_project_lock(raw, "zpkg.json")).is_err()
+}
