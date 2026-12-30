@@ -105,7 +105,7 @@ pub fn tap_update(
             found_target = true
         }
         let dir = tap_root_path(cfg, tap)
-        let is_git = std.sys.Fs.exists(std.path.join(dir, ".git")) catch { _ => false }
+        let is_git = std.sys.Fs.exists(std.path.join(dir, ".git")) catch { std.sys.IoError { .. } => false }
         if is_git {
             let _ = zpkg.source.git_run(["-C", dir.clone(), "fetch", "--all", "--prune", "--tags"], "")?
             let _ = zpkg.source.git_run(["-C", dir.clone(), "pull", "--ff-only"], "")?

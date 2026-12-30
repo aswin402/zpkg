@@ -131,12 +131,12 @@ pub fn validate_var_value(vdef: zpkg.manifest.VarDef, val: str) fails { zpkg.err
             }
         }
         .Choice => {
-            let ok = false
-            for opt in vdef.options {
+            let ok = for opt in vdef.options {
                 if opt == val {
-                    ok = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !ok {
                 let allowed = std.text.join(vdef.options, ", ")
@@ -346,7 +346,7 @@ priv fn render_stack_template_into(
     mut files: std.OrderedMap<str, VirtualFile>,
 ) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let tmpl_dir = std.path.join(resolved.stack_dir, manifest.template.root)
-    let has_tmpl = std.sys.Fs.exists(tmpl_dir) catch { _ => false }
+    let has_tmpl = std.sys.Fs.exists(tmpl_dir) catch { std.sys.IoError { .. } => false }
     if !has_tmpl {
         return
     }
@@ -497,7 +497,7 @@ priv fn resolve_layer_node(
         // Resolve child source: relative path inside same git/local stack stays inside the same tree & trust
         let child_resolved = if is_rel && !resolved.is_local {
             let rel_dir = std.path.normalize(std.path.join(resolved.stack_dir, child_raw))
-            let has_m = std.sys.Fs.exists(std.path.join(rel_dir, "stack.toml")) catch { _ => false }
+            let has_m = std.sys.Fs.exists(std.path.join(rel_dir, "stack.toml")) catch { std.sys.IoError { .. } => false }
             if !has_m {
                 fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml in relative layer '$child_raw' ('$rel_dir')" }
             }
@@ -523,8 +523,11 @@ priv fn resolve_layer_node(
 
         // Render forwarded [layers.vars] using parent's resolved vars
         let child_passed = std.OrderedMap.new<str, str>()
-        lref.vars.for_each { k, v =>
-            let rendered_v = zpkg.template.render_str(v, vars, "${manifest.name}/stack.toml") catch { _ => v.clone() }
+        let lv_keys: Vec<str> = []
+        lref.vars.for_each { k, _ => lv_keys.push(k.clone()) }
+        for k in lv_keys {
+            let v = lref.vars.get(k) catch { NotFound { .. } => continue }
+            let rendered_v = zpkg.template.render_str(v, vars, "${manifest.name}/stack.toml")?
             child_passed.insert(k.clone(), move rendered_v)
         }
 
@@ -638,7 +641,7 @@ pub fn compose_stack_pinned(
     let out_hooks: Vec<PlannedHook> = []
 
     let (root_manifest, root_answers) = resolve_layer_node(
-        resolved.clone(),
+        resolved,
         true,
         "",
         std.OrderedMap.new<str, str>(),

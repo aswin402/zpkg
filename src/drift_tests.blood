@@ -23,7 +23,7 @@ priv fn commit_all(dir: str, msg: str) -> str needs { std.sys.Process } fails { 
 test "3-way update preserves non-overlapping local edit while applying upstream fix" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_3way_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let repo = tmp.join("stack_repo")?
         init_git(repo)?
@@ -84,7 +84,7 @@ default = "app"
 test "3-way update advances floating external composed layer even when root rev is unchanged" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_float_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let layer_repo = tmp.join("layer_repo")?
         init_git(layer_repo)?
@@ -130,7 +130,7 @@ source = "git+file://$layer_repo"
 test "conflicting edit respects inline, rej, keep-local, and take-upstream modes" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_conf_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let repo = tmp.join("repo")?
         init_git(repo)?
@@ -181,7 +181,7 @@ test "conflicting edit respects inline, rej, keep-local, and take-upstream modes
 test "missing local snapshot cache falls back to git rev re-render" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_nosnap_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let repo = tmp.join("repo")?
         init_git(repo)?
@@ -212,7 +212,7 @@ test "missing local snapshot cache falls back to git rev re-render" {
 test "missing local snapshot for local-dir stack warns and falls back safely to 2-way" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_2way_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let sdir = tmp.join("local_stack")?
         wfile(std.path.join(sdir, "stack.toml"), "name = \"loc\"\nversion = \"0.1.0\"\n")?
@@ -238,7 +238,7 @@ test "missing local snapshot for local-dir stack warns and falls back safely to 
 test "standalone apply json_merge and append entries update cleanly without clobbering user edits" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_ov_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let brick = tmp.join("brick")?
         wfile(std.path.join(brick, "stack.toml"), """
@@ -308,7 +308,7 @@ merge = "append"
 test "multi-entry diff/update rejects --ref or --var without explicit id" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_ambig_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let s1 = tmp.join("s1")?
         let s2 = tmp.join("s2")?

@@ -16,7 +16,7 @@ priv fn setup_tap_repo(dir: str, catalog_toml: str) needs { std.sys.Fs, std.sys.
 test "tap add, list with fuzzy query, update, and remove" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_crud_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let tap_repo = tmp.join("tap_upstream")?
         let cat1 = """
@@ -72,7 +72,7 @@ source = "./stacks/blood-cli"
 test "ambiguous stack name across two taps fails with Ambiguous error" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_ambig_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let cat = """
 name = "t"
@@ -108,7 +108,7 @@ source = "./stacks/blood-cli"
 test "trusted tap pointing to external URL does not mark external source trusted" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_trust_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let ext_repo = tmp.join("external_stack")?
         std.sys.Fs.make_dir_all(ext_repo)?

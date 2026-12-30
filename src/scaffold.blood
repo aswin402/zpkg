@@ -69,9 +69,13 @@ pub fn write_file_bytes(
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 493u32) catch {
             e => fail zpkg.error.io_err("open executable file '$path'", e)
         }
-        defer std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
-        std.sys.Fs.write_all(fd, bytes) catch {
-            e => fail zpkg.error.io_err("write executable file '$path'", e)
+        let wres = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd) catch {
+            e => fail zpkg.error.io_err("close executable file '$path'", e)
+        }
+        match wres {
+            .Ok(_) => {}
+            .Err(e) => fail zpkg.error.io_err("write executable file '$path'", e),
         }
     } else {
         std.sys.Fs.write_atomic(path, bytes) catch {
@@ -85,7 +89,7 @@ priv fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
     let chunk = std.bytes.Bytes.with_capacity(1)
     while true {
         chunk.clear()
-        let n = std.sys.Stdio.read_in_max(mut chunk, 1) catch { _ => 0u64 }
+        let n = std.sys.Stdio.read_in_max(mut chunk, 1) catch { std.sys.IoError { .. } => 0u64 }
         if n == 0 {
             if line.is_empty() {
                 return .None
@@ -100,7 +104,7 @@ priv fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
             line.push_byte(b)
         }
     }
-    let s = line.to_str() catch { std.Malformed { .. } => "" }
+    let s = std.text.from_utf8_lossy(line.view_of())
     .Some(s)
 }
 
@@ -109,7 +113,7 @@ pub fn prompt_var(
     vdef: zpkg.manifest.VarDef,
     yes: bool,
     json_mode: bool,
-) -> Option<str> needs { std.sys.Stdio } fails { zpkg.error.ZpkgError } {
+) -> Option<str> needs { std.sys.Stdio } {
     if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
         return .None
     }
@@ -214,7 +218,7 @@ priv fn prompt_missing_vars_for_root(
     let manifest = zpkg.layers.load_stack_manifest(resolved.stack_dir)?
     for vdef in manifest.vars {
         if vars.get_cloned(vdef.name).is_none() {
-            if prompt_var("", vdef, yes, json_mode)? is .Some(val) {
+            if prompt_var("", vdef, yes, json_mode) is .Some(val) {
                 vars.insert(vdef.name.clone(), move val)
             }
         }
@@ -281,8 +285,14 @@ pub fn run_shell_command(
     overrides.insert("ZPKG_STACK_NAME", stack_name.clone())
     overrides.insert("ZPKG_STACK_VERSION", stack_version.clone())
     env_vars.for_each { k, v =>
-        let sn = zpkg.template.apply_filter(k, "snake", [], "<env>", 0) catch { _ => k.clone() }
-        let up = zpkg.template.apply_filter(sn, "upper", [], "<env>", 0) catch { _ => sn }
+        let sn = match try zpkg.template.apply_filter(k, "snake", [], "<env>", 0) {
+            .Ok(s) => s,
+            .Err(_) => k.clone(),
+        }
+        let up = match try zpkg.template.apply_filter(sn, "upper", [], "<env>", 0) {
+            .Ok(s) => s,
+            .Err(_) => sn,
+        }
         overrides.insert("ZPKG_VAR_$up", v.clone())
     }
 
@@ -419,7 +429,7 @@ priv fn execute_installs(
         }
         if !pi.step.when_file.is_empty() && !opts.dry_run {
             let check_p = std.path.join(target_dir, pi.step.when_file)
-            let has_f = std.sys.Fs.exists(check_p) catch { _ => false }
+            let has_f = std.sys.Fs.exists(check_p) catch { std.sys.IoError { .. } => false }
             if !has_f {
                 actions.push(CommandAction {
                     kind: "install",
@@ -532,9 +542,9 @@ pub fn run_new(
         }
     }
 
-    let dir_existed = std.sys.Fs.exists(target_dir) catch { _ => false }
+    let dir_existed = std.sys.Fs.exists(target_dir) catch { std.sys.IoError { .. } => false }
     if dir_existed && !opts.force {
-        let entries = std.sys.Fs.list(target_dir) catch { _ => [] }
+        let entries = std.sys.Fs.list(target_dir) catch { std.sys.IoError { .. } => [] }
         if !entries.is_empty() {
             fail zpkg.error.ZpkgError.ConflictRefused { paths: [target_dir.clone()] }
         }
@@ -570,7 +580,7 @@ pub fn run_new(
     execute_hooks_for_phase(composed.hooks, .PreCreate, target_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings) catch {
         e => {
             if !dir_existed {
-                let entries = std.sys.Fs.list(target_dir) catch { _ => [] }
+                let entries = std.sys.Fs.list(target_dir) catch { std.sys.IoError { .. } => [] }
                 if entries.is_empty() {
                     let _ = try std.sys.Fs.remove_tree(target_dir)
                 }
@@ -644,7 +654,7 @@ pub fn run_apply(
     opts: ScaffoldOptions,
     cfg: zpkg.config.GlobalConfig,
 ) -> ScaffoldReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
-    let dir_exists = std.sys.Fs.exists(project_dir) catch { _ => false }
+    let dir_exists = std.sys.Fs.exists(project_dir) catch { std.sys.IoError { .. } => false }
     if !dir_exists {
         fail zpkg.error.ZpkgError.Io { msg: "target project directory '$project_dir' does not exist" }
     }
@@ -658,7 +668,7 @@ pub fn run_apply(
 
     let stack_id = if opts.custom_id is .Some(cid) { cid.clone() } else { composed.root_manifest.name.clone() }
     let lock_path = std.path.join(project_dir, "zpkg.json")
-    let lock = if (std.sys.Fs.exists(lock_path) catch { _ => false }) {
+    let lock = if (std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }) {
         let raw_l = std.sys.Fs.read(lock_path) catch { e => fail zpkg.error.io_err("read zpkg.json", e) }
         let txt_l = std.text.from_utf8(raw_l) catch {
             std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: lock_path, msg: "zpkg.json is not valid UTF-8" }
@@ -684,7 +694,7 @@ pub fn run_apply(
     for rel in file_keys {
         let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
         let dest = std.path.join(project_dir, rel)
-        let exists = std.sys.Fs.exists(dest) catch { _ => false }
+        let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
         if exists && vf.merge == zpkg.manifest.MergeMode.Replace && !opts.force {
             refused.push(rel.clone())
         }
@@ -701,7 +711,7 @@ pub fn run_apply(
         for rel in file_keys {
             let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
             let dest = std.path.join(project_dir, rel)
-            let exists = std.sys.Fs.exists(dest) catch { _ => false }
+            let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
             let act = if !exists {
                 "create"
             } else {
@@ -735,7 +745,7 @@ pub fn run_apply(
     for rel in file_keys {
         let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
         let dest = std.path.join(project_dir, rel)
-        let exists = std.sys.Fs.exists(dest) catch { _ => false }
+        let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
         if !exists {
             write_file_bytes(dest, vf.bytes.view_of(), vf.executable)?
             file_actions.push(FileAction { path: rel.clone(), action: "create" })

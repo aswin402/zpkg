@@ -7,7 +7,7 @@ priv fn slice_str(s: str, from: u64, to: u64) -> str {
     let raw = std.bytes.of_str(s)
     let out = std.bytes.Bytes.with_capacity(to - from)
     out.push_bytes(raw.view_of()[from..to])
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
@@ -71,7 +71,7 @@ priv fn split_words(s: str) -> Vec<str> {
         let is_alnum = is_ascii_alpha(b) || is_ascii_digit(b)
         if !is_alnum {
             if !cur.is_empty() {
-                let w = cur.to_str() catch { std.Malformed { .. } => "" }
+                let w = std.text.from_utf8_lossy(cur.view_of())
                 words.push(move w)
                 cur.clear()
             }
@@ -82,7 +82,7 @@ priv fn split_words(s: str) -> Vec<str> {
             let prev_is_lower_or_digit = is_ascii_lower(prev) || is_ascii_digit(prev)
             let next_is_lower = (i + 1 < n) && is_ascii_lower(v[i + 1])
             if prev_is_lower_or_digit || (is_ascii_upper(prev) && next_is_lower) {
-                let w = cur.to_str() catch { std.Malformed { .. } => "" }
+                let w = std.text.from_utf8_lossy(cur.view_of())
                 words.push(move w)
                 cur.clear()
             }
@@ -94,7 +94,7 @@ priv fn split_words(s: str) -> Vec<str> {
         }
     }
     if !cur.is_empty() {
-        let w = cur.to_str() catch { std.Malformed { .. } => "" }
+        let w = std.text.from_utf8_lossy(cur.view_of())
         words.push(move w)
     }
     words
@@ -258,7 +258,7 @@ priv fn lex_condition(expr: str, file_label: str, line: u64) -> Vec<CondTok> fai
                     msg: "unterminated string literal in condition",
                 }
             }
-            let s = buf.to_str() catch { std.Malformed { .. } => "" }
+            let s = std.text.from_utf8_lossy(buf.view_of())
             toks.push(CondTok.StrLit { val: move s })
             continue
         }
@@ -554,7 +554,7 @@ priv fn parse_filter_call(seg: str, file_label: str, line: u64) -> (str, Vec<str
                 msg: "unterminated string argument in filter '$seg'",
             }
         }
-        let arg_s = buf.to_str() catch { std.Malformed { .. } => "" }
+        let arg_s = std.text.from_utf8_lossy(buf.view_of())
         args.push(move arg_s)
     }
     (name, args)
@@ -892,13 +892,13 @@ priv fn render_nodes(
                 out.push_str(v)
             }
             .If { branches, else_body, .. } => {
-                let matched = false
-                for br in branches {
+                let matched = for br in branches {
                     if eval_condition(br.cond, vars, file_label, br.line)? {
                         render_nodes(br.body.view_of(), vars, file_label, mut out)?
-                        matched = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !matched {
                     render_nodes(else_body.view_of(), vars, file_label, mut out)?

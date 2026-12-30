@@ -10,7 +10,7 @@ priv fn write_file_str(path: str, content: str) needs { std.sys.Fs } fails { std
 test "composes base layer and child stack with json_merge, append, and replace" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_comp_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let base_dir = tmp.join("base")?
         write_file_str(std.path.join(base_dir, "stack.toml"), """
@@ -89,7 +89,7 @@ merge = "append"
 test "detects layer dependency cycle" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_cyc_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let a_dir = tmp.join("a")?
         let b_dir = tmp.join("b")?
@@ -122,7 +122,7 @@ source = "../a"
 test "deduplicates diamond layer dependency" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_dia_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let base_dir = tmp.join("base")?
         write_file_str(std.path.join(base_dir, "stack.toml"), """
@@ -180,7 +180,7 @@ source = "../right"
 test "rejects symlink inside template directory" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_sym_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let sdir = tmp.join("evil")?
         write_file_str(std.path.join(sdir, "stack.toml"), "name = \"evil\"\nversion = \"0.1.0\"\n")?
@@ -202,7 +202,7 @@ test "rejects symlink inside template directory" {
 test "local stack composing remote git layer keeps remote hook untrusted" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_trust_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let remote_layer = tmp.join("remote_layer")?
         std.sys.Fs.make_dir_all(remote_layer)?
@@ -248,7 +248,7 @@ command = "echo local"
 test "conditional layer skipped when when_expr is false" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_when_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let opt_dir = tmp.join("ci")?
         write_file_str(std.path.join(opt_dir, "stack.toml"), "name = \"ci\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?

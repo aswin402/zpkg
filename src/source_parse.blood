@@ -12,7 +12,7 @@ priv fn slice_owned(s: str, from: u64, to: u64) -> str {
     let raw = std.bytes.of_str(s)
     let v = raw.view_of()
     out.push_bytes(v[from..to])
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn trim_slashes(s: str) -> str {
@@ -50,7 +50,7 @@ priv fn validate_clean_subdir(sub: str) -> str fails { zpkg.error.ZpkgError } {
             if clean.is_empty() {
                 fail zpkg.error.ZpkgError.InvalidSource { msg: "subdir escapes repository root: '$sub'" }
             }
-            let _ = clean.pop() catch { NotFound { .. } => "" }
+            clean = clean.slice(0, clean.len() - 1)
         } else {
             clean.push(part.clone())
         }

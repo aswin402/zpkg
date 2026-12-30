@@ -16,7 +16,7 @@ priv fn git_commit_all(dir: str, msg: str) -> str needs { std.sys.Process } fail
 test "resolves local git repo, checks out tag, and advances semver tag skipping prerelease" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_src_semver_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let repo = tmp.join("upstream")?
         init_test_git_repo(repo)?
@@ -60,7 +60,7 @@ test "resolves local git repo, checks out tag, and advances semver tag skipping 
 test "offline mode rejects uncached git source and succeeds when cached" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_src_offline_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let repo = tmp.join("upstream")?
         init_test_git_repo(repo)?
@@ -87,7 +87,7 @@ test "offline mode rejects uncached git source and succeeds when cached" {
 test "snapshot save and load round-trips text and binary files" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_snap_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
         let files = std.OrderedMap.new<str, SnapshotFile>()
@@ -127,7 +127,7 @@ test "snapshot save and load round-trips text and binary files" {
 test "cache clean prunes repos by default and spares active project snapshot" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cache_")?
-        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
         let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
         let files1 = std.OrderedMap.new<str, SnapshotFile>()
