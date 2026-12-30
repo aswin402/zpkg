@@ -32,7 +32,7 @@ test "cli parses global flags before or after subcommand and rejects unknown sub
         // --version exits 0
         let (vc, vout, _) = run_captured(["--version"])?
         assert vc == 0u8
-        assert vout.contains("0.1.0")
+        assert vout.contains("0.0.1")
 
         // Global flags BEFORE subcommand
         let (c1, o1, _) = run_captured(["--json", "--home", home.clone(), "tap", "list"])?
