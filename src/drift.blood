@@ -1,0 +1,927 @@
+namespace zpkg.drift
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ConflictMode {
+    Inline,
+    Rej,
+    KeepLocal,
+    TakeUpstream,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FileStatus {
+    Unchanged,
+    UpstreamAdded,
+    UpstreamUpdated,
+    UpstreamRemoved,
+    AutoMerged,
+    Conflict,
+    BinaryConflict,
+    DeleteModifyConflict,
+    ModifyDeleteConflict,
+    AddAddConflict,
+    LocalOnly2Way,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileDrift {
+    pub path: str,
+    pub status: FileStatus,
+    pub unified_diff: str,
+    pub rej_path: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct EntryDrift {
+    pub id: str,
+    pub old_ref: str,
+    pub new_ref: str,
+    pub old_rev: str,
+    pub new_rev: str,
+    pub two_way_fallback: bool,
+    pub files: Vec<FileDrift>,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateOptions {
+    pub ref_override: Option<str> = .None,
+    pub prerelease: bool = false,
+    pub vars: std.OrderedMap<str, str>,
+    pub conflict: ConflictMode = ConflictMode.Inline,
+    pub force: bool = false,
+    pub dry_run: bool = false,
+    pub trust: bool = false,
+    pub no_hooks: bool = false,
+    pub yes: bool = false,
+    pub offline: bool = false,
+    pub json_mode: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdateReport {
+    pub entries: Vec<EntryDrift>,
+    pub has_conflicts: bool,
+    pub dry_run: bool,
+    pub commands: Vec<zpkg.scaffold.CommandAction>,
+}
+
+pub fn file_status_str(s: FileStatus) -> str {
+    match s {
+        .Unchanged => "unchanged",
+        .UpstreamAdded => "added",
+        .UpstreamUpdated => "updated",
+        .UpstreamRemoved => "removed",
+        .AutoMerged => "merged",
+        .Conflict => "conflict",
+        .BinaryConflict => "binary_conflict",
+        .DeleteModifyConflict => "delete_modify_conflict",
+        .ModifyDeleteConflict => "modify_delete_conflict",
+        .AddAddConflict => "add_add_conflict",
+        .LocalOnly2Way => "local_only_2way",
+    }
+}
+
+pub fn is_conflict_status(s: FileStatus) -> bool {
+    s is .Conflict | .BinaryConflict | .DeleteModifyConflict | .ModifyDeleteConflict | .AddAddConflict
+}
+
+pub fn parse_conflict_mode(s: str) -> ConflictMode fails { zpkg.error.ZpkgError } {
+    if s == "inline" || s.is_empty() {
+        return ConflictMode.Inline
+    }
+    if s == "rej" {
+        return ConflictMode.Rej
+    }
+    if s == "keep-local" {
+        return ConflictMode.KeepLocal
+    }
+    if s == "take-upstream" {
+        return ConflictMode.TakeUpstream
+    }
+    fail zpkg.error.ZpkgError.InvalidSource {
+        msg: "invalid --conflict mode '$s' (expected inline, rej, keep-local, or take-upstream)",
+    }
+}
+
+// ── Semantic 3-way JSON object merge ─────────────────────────────────────
+
+priv fn obj_lookup(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+priv fn merge_json_3way_at(
+    prefix: str,
+    base: std.json.Value,
+    local: std.json.Value,
+    target: std.json.Value,
+    mut conflicts: Vec<str>,
+) -> std.json.Value {
+    match (base, local, target) {
+        (.Object { .. }, .Object { keys: lkeys, values: lvals }, .Object { keys: tkeys, values: tvals }) => {
+            let out = std.json.object()
+            let seen = Set.new<str>()
+            for i in 0..lkeys.len() {
+                let k = lkeys[i].clone()
+                if seen.contains(k) { continue }
+                let _ = seen.insert(k.clone())
+                let kpath = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
+                let lv = lvals[i].clone()
+                let bv_opt = obj_lookup(base, k)
+                let tv_opt = obj_lookup(target, k)
+                match (bv_opt, tv_opt) {
+                    (.None, .None) => {
+                        // User-only key
+                        out.push(k, lv)
+                    }
+                    (.None, .Some(tv)) => {
+                        if lv == tv {
+                            out.push(k, tv)
+                        } else if lv.is_object() && tv.is_object() {
+                            let merged = merge_json_3way_at(kpath, std.json.object().finish(), lv, tv, mut conflicts)
+                            out.push(k, merged)
+                        } else {
+                            conflicts.push(kpath)
+                            out.push(k, lv)
+                        }
+                    }
+                    (.Some(bv), .None) => {
+                        if lv == bv {
+                            // Upstream removed unchanged key -> omit
+                        } else {
+                            conflicts.push(kpath)
+                            out.push(k, lv)
+                        }
+                    }
+                    (.Some(bv), .Some(tv)) => {
+                        if bv == tv {
+                            out.push(k, lv)
+                        } else if lv == bv {
+                            out.push(k, tv)
+                        } else if lv == tv {
+                            out.push(k, tv)
+                        } else if bv.is_object() && lv.is_object() && tv.is_object() {
+                            let merged = merge_json_3way_at(kpath, bv, lv, tv, mut conflicts)
+                            out.push(k, merged)
+                        } else {
+                            conflicts.push(kpath)
+                            out.push(k, lv)
+                        }
+                    }
+                }
+            }
+            // Keys in target not present in local
+            for j in 0..tkeys.len() {
+                let k = tkeys[j].clone()
+                if seen.contains(k) { continue }
+                let _ = seen.insert(k.clone())
+                let kpath = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
+                let tv = tvals[j].clone()
+                let bv_opt = obj_lookup(base, k)
+                match bv_opt {
+                    .None => {
+                        // Newly added upstream
+                        out.push(k, tv)
+                    }
+                    .Some(bv) => {
+                        if bv == tv {
+                            // User deleted an unchanged key -> keep deleted
+                        } else {
+                            // Upstream modified a key user deleted -> conflict
+                            conflicts.push(kpath)
+                        }
+                    }
+                }
+            }
+            out.finish()
+        }
+        (b, l, t) => {
+            if b == t {
+                l.clone()
+            } else if l == b {
+                t.clone()
+            } else if l == t {
+                t.clone()
+            } else {
+                conflicts.push(if prefix.is_empty() { "<root>" } else { prefix.clone() })
+                l.clone()
+            }
+        }
+    }
+}
+
+pub fn merge_json_3way(
+    base: std.json.Value,
+    local: std.json.Value,
+    target: std.json.Value,
+) -> (std.json.Value, Vec<str>) {
+    let conflicts: Vec<str> = []
+    let merged = merge_json_3way_at("", base, local, target, mut conflicts)
+    (merged, conflicts)
+}
+
+// ── Semantic 3-way line-delta append merge ───────────────────────────────
+
+pub fn merge_append_3way(base: str, local: str, target: str) -> str {
+    let base_set = Set.new<str>()
+    for line in base.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            let _ = base_set.insert(t)
+        }
+    }
+    let target_set = Set.new<str>()
+    for line in target.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            let _ = target_set.insert(t)
+        }
+    }
+    let removed = Set.new<str>()
+    for b in base_set.items_view() {
+        if !target_set.contains(b) {
+            let _ = removed.insert(b.clone())
+        }
+    }
+
+    let out_lines: Vec<str> = []
+    let present = Set.new<str>()
+    for line in local.lines() {
+        let t = line.trim()
+        if !t.is_empty() && removed.contains(t) {
+            continue
+        }
+        if !t.is_empty() {
+            let _ = present.insert(t)
+        }
+        out_lines.push(line.clone())
+    }
+    for line in target.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !base_set.contains(t) && !present.contains(t) {
+            let _ = present.insert(t)
+            out_lines.push(line.clone())
+        }
+    }
+    let joined = std.text.join(out_lines, "\n")
+    if !joined.is_empty() && (local.ends_with("\n") || target.ends_with("\n")) {
+        "$joined\n"
+    } else {
+        joined
+    }
+}
+
+// ── Helpers for resolving Base & Target trees ────────────────────────────
+
+priv fn entry_git_url(entry: zpkg.manifest.AppliedEntry) -> str {
+    if !entry.subdir.is_empty() && entry.source.ends_with("//${entry.subdir}") {
+        let cut = entry.source.len() - entry.subdir.len() - 2
+        let raw = std.bytes.of_str(entry.source)
+        let out = std.bytes.Bytes.with_capacity(cut)
+        out.push_bytes(raw.view_of()[0..cut])
+        out.to_str() catch { std.Malformed { .. } => entry.source.clone() }
+    } else {
+        entry.source.clone()
+    }
+}
+
+priv fn reconstruct_base(
+    entry: zpkg.manifest.AppliedEntry,
+    cfg: zpkg.config.GlobalConfig,
+    offline: bool,
+) -> (Option<std.OrderedMap<str, zpkg.source.SnapshotFile>>, bool, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    // 1. Fast local snapshot cache hit
+    if zpkg.source.load_snapshot(cfg, entry.base_snapshot)? is .Some(snap) {
+        return (.Some(snap), false, [])
+    }
+    // 2. Git rev fallback (works across machines!)
+    if !entry.rev.is_empty() {
+        let url = entry_git_url(entry)
+        let base_spec = zpkg.source_parse.SourceSpec.Git {
+            url,
+            subdir: entry.subdir.clone(),
+            ref_name: entry.rev.clone(),
+        }
+        let base_resolved = zpkg.source.resolve_source(base_spec, cfg, offline)?
+        let pinned = std.OrderedMap.new<str, str>()
+        for l in entry.layers {
+            if !l.rev.is_empty() {
+                pinned.insert(l.id.clone(), l.rev.clone())
+            }
+        }
+        let composed = zpkg.layers.compose_stack_pinned(
+            base_resolved,
+            entry.answers,
+            pinned,
+            { _, _ => .None },
+            cfg,
+            offline,
+        )?
+        let base_map = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
+        composed.files.for_each { k, vf =>
+            let mode = if entry.files.get_cloned(k) is .Some(tf) {
+                tf.mode
+            } else {
+                vf.merge
+            }
+            base_map.insert(k.clone(), zpkg.source.SnapshotFile {
+                bytes: vf.bytes.clone(),
+                is_binary: vf.is_binary,
+                executable: vf.executable,
+                mode,
+            })
+        }
+        return (.Some(base_map), false, [])
+    }
+    // 3. Local-directory stack whose snapshot cache was pruned -> safe 2-way fallback
+    let warns: Vec<str> = [
+        "base snapshot '${entry.base_snapshot}' missing for local stack '${entry.id}'; falling back to safe 2-way diff (locally modified files will not be overwritten)",
+    ]
+    (.None, true, warns)
+}
+
+priv fn resolve_target(
+    entry: zpkg.manifest.AppliedEntry,
+    opts: UpdateOptions,
+    cfg: zpkg.config.GlobalConfig,
+    allow_prompt: bool,
+) -> (zpkg.layers.ComposedStack, str, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let vars_merged = entry.answers.clone()
+    opts.vars.for_each { k, v =>
+        vars_merged.insert(k.clone(), v.clone())
+    }
+    let resolved = if entry.rev.is_empty() {
+        let loc_spec = zpkg.source_parse.SourceSpec.Local { path: entry.source.clone() }
+        zpkg.source.resolve_source(loc_spec, cfg, opts.offline)?
+    } else {
+        let url = entry_git_url(entry)
+        let bare = zpkg.source.ensure_bare_repo(cfg, url, entry.rev, opts.offline)?
+        let (target_ref, target_rev) = if opts.ref_override is .Some(ov) {
+            let tmp_spec = zpkg.source_parse.SourceSpec.Git {
+                url: url.clone(),
+                subdir: entry.subdir.clone(),
+                ref_name: ov.clone(),
+            }
+            let r = zpkg.source.resolve_source(tmp_spec, cfg, opts.offline)?
+            (ov.clone(), r.rev)
+        } else {
+            zpkg.source.resolve_upstream_target_ref(bare, entry.ref_name, entry.rev, opts.offline, opts.prerelease)?
+        }
+        let target_spec = zpkg.source_parse.SourceSpec.Git {
+            url,
+            subdir: entry.subdir.clone(),
+            ref_name: target_rev.clone(),
+        }
+        let r = zpkg.source.resolve_source(target_spec, cfg, opts.offline)?
+        zpkg.source.ResolvedSource {
+            ref_name: target_ref,
+            tap_name: entry.tap.clone(),
+            ..r
+        }
+    }
+
+    // Prompt for any newly declared variables in updated stack.toml when interactive
+    if allow_prompt && !opts.yes && !opts.json_mode && std.sys.Stdio.is_tty(0i32) {
+        let manifest = zpkg.layers.load_stack_manifest(resolved.stack_dir)?
+        for vdef in manifest.vars {
+            if vars_merged.get_cloned(vdef.name).is_none() {
+                if zpkg.scaffold.prompt_var("", vdef, opts.yes, opts.json_mode)? is .Some(v) {
+                    vars_merged.insert(vdef.name.clone(), move v)
+                }
+            }
+        }
+    }
+
+    let composed = zpkg.layers.compose_stack(resolved, vars_merged, { _, _ => .None }, cfg, opts.offline)?
+    let new_ref = composed.root_resolved.ref_name.clone()
+    let new_rev = composed.root_resolved.rev.clone()
+    (composed, new_ref, new_rev)
+}
+
+priv fn unified_str(a: [u8], b: [u8], label_a: str, label_b: str) -> str {
+    let raw = diff.format_unified(a, b, label_a, label_b, 3u64)
+    raw.to_str() catch { std.Malformed { .. } => "<binary diff>" }
+}
+
+priv fn load_project_lock_file(project_dir: str) -> (str, zpkg.manifest.ProjectLock) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let lock_path = std.path.join(project_dir, "zpkg.json")
+    let exists = std.sys.Fs.exists(lock_path) catch { _ => false }
+    if !exists {
+        fail zpkg.error.ZpkgError.InvalidManifest {
+            path: lock_path,
+            msg: "no zpkg.json found in '$project_dir'",
+        }
+    }
+    let raw = std.sys.Fs.read(lock_path) catch { e => fail zpkg.error.io_err("read zpkg.json", e) }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: lock_path, msg: "zpkg.json is not valid UTF-8" }
+    }
+    let lock = zpkg.manifest.parse_project_lock(text, lock_path)?
+    (lock_path, lock)
+}
+
+priv fn select_entry_indices(
+    lock: zpkg.manifest.ProjectLock,
+    id_opt: Option<str>,
+    opts: UpdateOptions,
+) -> Vec<u64> fails { zpkg.error.ZpkgError } {
+    if id_opt is .Some(want_id) {
+        for i in 0..lock.applied.len() {
+            if lock.applied[i].id == want_id {
+                return [i]
+            }
+        }
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "no applied stack/layer with id '$want_id' in zpkg.json" }
+    }
+    if lock.applied.len() > 1 && (opts.ref_override.is_some() || !opts.vars.is_empty()) {
+        fail zpkg.error.ZpkgError.Ambiguous {
+            msg: "multiple applied stacks in zpkg.json; specify [id] when passing --ref or --var",
+        }
+    }
+    let idxs: Vec<u64> = []
+    for i in 0..lock.applied.len() {
+        idxs.push(i)
+    }
+    idxs
+}
+
+priv enum WriteOp {
+    None,
+    Write { bytes: Vec<u8>, executable: bool },
+    Delete,
+    WriteRej { rej_path: str, rej_bytes: Vec<u8> },
+}
+
+priv fn plan_and_optionally_apply_entry(
+    project_dir: str,
+    entry: zpkg.manifest.AppliedEntry,
+    opts: UpdateOptions,
+    cfg: zpkg.config.GlobalConfig,
+    apply_changes: bool,
+) -> (EntryDrift, zpkg.manifest.AppliedEntry, Vec<zpkg.layers.PlannedHook>, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let (base_opt, two_way, base_warnings) = reconstruct_base(entry, cfg, opts.offline)?
+    let (target_composed, new_ref, new_rev) = resolve_target(entry, opts, cfg, apply_changes)?
+
+    let warnings = base_warnings
+    let drifts: Vec<FileDrift> = []
+    let has_unresolved_conflict = false
+    let ops: Vec<(str, WriteOp)> = []
+
+    // Collect union of paths from Base and Target (sorted)
+    let path_set = Set.new<str>()
+    if base_opt is .Some(bmap) {
+        bmap.for_each { k, _ => let _ = path_set.insert(k.clone()) }
+    }
+    target_composed.files.for_each { k, _ => let _ = path_set.insert(k.clone()) }
+    let all_paths: Vec<str> = []
+    for p in path_set.items_view() {
+        all_paths.push(p.clone())
+    }
+    all_paths.sort()
+
+    let new_tracked = std.OrderedMap.new<str, zpkg.manifest.TrackedFile>()
+    let new_snap = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
+
+    for rel in all_paths {
+        let disk_path = std.path.join(project_dir, rel)
+        let local_opt: Option<Vec<u8>> = if (std.sys.Fs.exists(disk_path) catch { _ => false }) {
+            let b = std.sys.Fs.read(disk_path) catch { e => fail zpkg.error.io_err("read '$disk_path'", e) }
+            .Some(b)
+        } else {
+            .None
+        }
+        let target_opt = target_composed.files.get_cloned(rel)
+
+        // Determine tracked overlay mode (from existing lock or target rule)
+        let tracked_mode = if entry.files.get_cloned(rel) is .Some(tf) {
+            tf.mode
+        } else if target_opt is .Some(tv) {
+            tv.merge
+        } else {
+            zpkg.manifest.MergeMode.Replace
+        }
+
+        // Skip skip_if_exists paths that were never tracked
+        if tracked_mode == zpkg.manifest.MergeMode.SkipIfExists && entry.files.get_cloned(rel).is_none() && local_opt.is_some() {
+            continue
+        }
+
+        // Record new target metadata for snapshot & lock
+        if target_opt is .Some(tv) {
+            let h = zpkg.digest.blake3_hex(tv.bytes.view_of())
+            new_tracked.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: tracked_mode })
+            new_snap.insert(rel.clone(), zpkg.source.SnapshotFile {
+                bytes: tv.bytes.clone(),
+                is_binary: tv.is_binary,
+                executable: tv.executable,
+                mode: tracked_mode,
+            })
+        }
+
+        // 2-way fallback when Base snapshot is unavailable
+        if two_way {
+            match (local_opt, target_opt) {
+                (.None, .Some(tv)) => {
+                    drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamAdded, unified_diff: "", rej_path: "" })
+                    ops.push((rel.clone(), WriteOp.Write { bytes: tv.bytes.clone(), executable: tv.executable }))
+                }
+                (.Some(lb), .Some(tv)) => {
+                    if lb != tv.bytes {
+                        let u = if tv.is_binary || zpkg.template.is_binary_bytes(lb.view_of()) {
+                            "<binary differs>"
+                        } else {
+                            unified_str(lb.view_of(), tv.bytes.view_of(), "local/$rel", "upstream/$rel")
+                        }
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.LocalOnly2Way, unified_diff: u, rej_path: "" })
+                        // Never overwrite locally modified files in 2-way fallback!
+                    }
+                }
+                _ => {}
+            }
+            continue
+        }
+
+        let .Some(bmap) = base_opt else { continue }
+        let base_opt_file = bmap.get_cloned(rel)
+
+        // ── Semantic 3-way overlays for standalone `apply` entries ───────
+        if tracked_mode == zpkg.manifest.MergeMode.JsonMerge {
+            match (base_opt_file, local_opt, target_opt) {
+                (.Some(bf), .Some(lb), .Some(tv)) => {
+                    if bf.bytes == tv.bytes {
+                        continue
+                    }
+                    let bs = std.text.from_utf8(bf.bytes) catch { _ => "{}" }
+                    let ls = std.text.from_utf8(lb) catch { _ => "{}" }
+                    let ts = std.text.from_utf8(tv.bytes) catch { _ => "{}" }
+                    let bv = std.json.Value.parse(bs) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid base JSON: $e" } }
+                    let lv = std.json.Value.parse(ls) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid local JSON: $e" } }
+                    let tv_val = std.json.Value.parse(ts) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid upstream JSON: $e" } }
+                    let (merged_v, jconflicts) = merge_json_3way(bv, lv, tv_val)
+                    let compact = merged_v.encode()
+                    let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+                    let merged_bytes = std.bytes.of_str("$pretty\n")
+                    let u = unified_str(lb.view_of(), merged_bytes.view_of(), "local/$rel", "merged/$rel")
+                    if jconflicts.is_empty() {
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.AutoMerged, unified_diff: u, rej_path: "" })
+                        ops.push((rel.clone(), WriteOp.Write { bytes: move merged_bytes, executable: tv.executable }))
+                    } else {
+                        let ckeys = std.text.join(jconflicts, ", ")
+                        match opts.conflict {
+                            .KeepLocal => {
+                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Unchanged, unified_diff: "", rej_path: "" })
+                            }
+                            .TakeUpstream => {
+                                let forced = zpkg.layers.deep_json_merge(lv, tv_val)
+                                let fc = forced.encode()
+                                let fp = std.json.format_pretty(fc) catch { std.json.Bad { .. } => fc }
+                                let fb = std.bytes.of_str("$fp\n")
+                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: u, rej_path: "" })
+                                ops.push((rel.clone(), WriteOp.Write { bytes: move fb, executable: tv.executable }))
+                            }
+                            .Rej => {
+                                has_unresolved_conflict = true
+                                let rej_rel = "$rel.zpkg.rej"
+                                warnings.push("JSON key conflict in '$rel' ($ckeys); wrote $rej_rel")
+                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Conflict, unified_diff: u, rej_path: rej_rel.clone() })
+                                ops.push((rel.clone(), WriteOp.WriteRej { rej_path: rej_rel, rej_bytes: tv.bytes.clone() }))
+                            }
+                            .Inline => {
+                                has_unresolved_conflict = true
+                                warnings.push("JSON key conflict in '$rel' ($ckeys); left local file intact")
+                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Conflict, unified_diff: u, rej_path: "" })
+                            }
+                        }
+                    }
+                    continue
+                }
+                (.None, .Some(lb), .Some(tv)) => {
+                    let ls = std.text.from_utf8(lb) catch { _ => "{}" }
+                    let ts = std.text.from_utf8(tv.bytes) catch { _ => "{}" }
+                    let lv = std.json.Value.parse(ls) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid local JSON: $e" } }
+                    let tv_val = std.json.Value.parse(ts) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid upstream JSON: $e" } }
+                    let merged = zpkg.layers.deep_json_merge(lv, tv_val)
+                    let compact = merged.encode()
+                    let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+                    let out_b = std.bytes.of_str("$pretty\n")
+                    drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: unified_str(lb.view_of(), out_b.view_of(), "local/$rel", "merged/$rel"), rej_path: "" })
+                    ops.push((rel.clone(), WriteOp.Write { bytes: move out_b, executable: tv.executable }))
+                    continue
+                }
+                _ => {}
+            }
+        }
+
+        if tracked_mode == zpkg.manifest.MergeMode.Append {
+            match (base_opt_file, local_opt, target_opt) {
+                (.Some(bf), .Some(lb), .Some(tv)) => {
+                    if bf.bytes == tv.bytes {
+                        continue
+                    }
+                    let bs = std.text.from_utf8(bf.bytes) catch { _ => "" }
+                    let ls = std.text.from_utf8(lb) catch { _ => "" }
+                    let ts = std.text.from_utf8(tv.bytes) catch { _ => "" }
+                    let merged_s = merge_append_3way(bs, ls, ts)
+                    let merged_b = std.bytes.of_str(merged_s)
+                    if merged_b != lb {
+                        let u = unified_str(lb.view_of(), merged_b.view_of(), "local/$rel", "merged/$rel")
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.AutoMerged, unified_diff: u, rej_path: "" })
+                        ops.push((rel.clone(), WriteOp.Write { bytes: move merged_b, executable: tv.executable }))
+                    }
+                    continue
+                }
+                _ => {}
+            }
+        }
+
+        // ── Full-file 3-way merge (`mode == .Replace`) ───────────────────
+        match (base_opt_file, local_opt, target_opt) {
+            (.Some(bf), .Some(lb), .Some(tv)) => {
+                if bf.bytes == tv.bytes {
+                    // Upstream unchanged -> keep local untouched
+                    continue
+                }
+                if lb == tv.bytes {
+                    // Already matches target
+                    continue
+                }
+                if lb == bf.bytes {
+                    // Unmodified locally -> clean fast-forward
+                    let u = if tv.is_binary || bf.is_binary { "" } else { unified_str(lb.view_of(), tv.bytes.view_of(), "local/$rel", "upstream/$rel") }
+                    drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: u, rej_path: "" })
+                    ops.push((rel.clone(), WriteOp.Write { bytes: tv.bytes.clone(), executable: tv.executable }))
+                    continue
+                }
+                // Both sides modified
+                let is_bin = bf.is_binary || tv.is_binary || zpkg.template.is_binary_bytes(lb.view_of())
+                if is_bin {
+                    match opts.conflict {
+                        .KeepLocal => drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Unchanged, unified_diff: "", rej_path: "" }),
+                        .TakeUpstream => {
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: "<binary>", rej_path: "" })
+                            ops.push((rel.clone(), WriteOp.Write { bytes: tv.bytes.clone(), executable: tv.executable }))
+                        }
+                        _ => {
+                            has_unresolved_conflict = true
+                            warnings.push("binary conflict in '$rel'; left local file intact")
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.BinaryConflict, unified_diff: "<binary conflict>", rej_path: "" })
+                        }
+                    }
+                    continue
+                }
+                let mopts = diff.Merge3Options {
+                    marker_size: 7u64,
+                    style: diff.ConflictStyle.Merge,
+                    base_label: "base",
+                    ours_label: "local",
+                    theirs_label: "upstream",
+                }
+                let mout = diff.merge_lines_3way(bf.bytes.view_of(), lb.view_of(), tv.bytes.view_of(), mopts)
+                if mout.conflicts == 0 {
+                    let merged_vec = std.bytes.Bytes.into_vec(move mout.bytes)
+                    let u = unified_str(lb.view_of(), merged_vec.view_of(), "local/$rel", "merged/$rel")
+                    drifts.push(FileDrift { path: rel.clone(), status: FileStatus.AutoMerged, unified_diff: u, rej_path: "" })
+                    ops.push((rel.clone(), WriteOp.Write { bytes: move merged_vec, executable: tv.executable }))
+                } else {
+                    let u = unified_str(bf.bytes.view_of(), tv.bytes.view_of(), "base/$rel", "upstream/$rel")
+                    match opts.conflict {
+                        .Inline => {
+                            has_unresolved_conflict = true
+                            let merged_vec = std.bytes.Bytes.into_vec(move mout.bytes)
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Conflict, unified_diff: u, rej_path: "" })
+                            ops.push((rel.clone(), WriteOp.Write { bytes: move merged_vec, executable: tv.executable }))
+                        }
+                        .Rej => {
+                            has_unresolved_conflict = true
+                            let rej_rel = "$rel.zpkg.rej"
+                            let rej_b = std.bytes.of_str(u)
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Conflict, unified_diff: u, rej_path: rej_rel.clone() })
+                            ops.push((rel.clone(), WriteOp.WriteRej { rej_path: rej_rel, rej_bytes: move rej_b }))
+                        }
+                        .KeepLocal => {
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Unchanged, unified_diff: "", rej_path: "" })
+                        }
+                        .TakeUpstream => {
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: u, rej_path: "" })
+                            ops.push((rel.clone(), WriteOp.Write { bytes: tv.bytes.clone(), executable: tv.executable }))
+                        }
+                    }
+                }
+            }
+            (.Some(bf), .None, .Some(tv)) => {
+                if bf.bytes == tv.bytes {
+                    // User deleted an unchanged file -> respect deletion
+                    continue
+                }
+                match opts.conflict {
+                    .KeepLocal => drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Unchanged, unified_diff: "", rej_path: "" }),
+                    .TakeUpstream => {
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamAdded, unified_diff: "", rej_path: "" })
+                        ops.push((rel.clone(), WriteOp.Write { bytes: tv.bytes.clone(), executable: tv.executable }))
+                    }
+                    _ => {
+                        has_unresolved_conflict = true
+                        warnings.push("modify/delete conflict in '$rel' (deleted locally, updated upstream)")
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.ModifyDeleteConflict, unified_diff: "", rej_path: "" })
+                    }
+                }
+            }
+            (.Some(bf), .Some(lb), .None) => {
+                if lb == bf.bytes {
+                    drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamRemoved, unified_diff: "", rej_path: "" })
+                    ops.push((rel.clone(), WriteOp.Delete))
+                } else {
+                    match opts.conflict {
+                        .KeepLocal => drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Unchanged, unified_diff: "", rej_path: "" }),
+                        .TakeUpstream => {
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamRemoved, unified_diff: "", rej_path: "" })
+                            ops.push((rel.clone(), WriteOp.Delete))
+                        }
+                        _ => {
+                            has_unresolved_conflict = true
+                            warnings.push("delete/modify conflict in '$rel' (modified locally, removed upstream)")
+                            drifts.push(FileDrift { path: rel.clone(), status: FileStatus.DeleteModifyConflict, unified_diff: "", rej_path: "" })
+                        }
+                    }
+                }
+            }
+            (.None, .None, .Some(tv)) => {
+                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamAdded, unified_diff: "", rej_path: "" })
+                ops.push((rel.clone(), WriteOp.Write { bytes: tv.bytes.clone(), executable: tv.executable }))
+            }
+            (.None, .Some(lb), .Some(tv)) => {
+                if lb == tv.bytes {
+                    continue
+                }
+                let u = if tv.is_binary || zpkg.template.is_binary_bytes(lb.view_of()) { "<binary>" } else { unified_str(lb.view_of(), tv.bytes.view_of(), "local/$rel", "upstream/$rel") }
+                match opts.conflict {
+                    .KeepLocal => drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Unchanged, unified_diff: "", rej_path: "" }),
+                    .TakeUpstream => {
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: u, rej_path: "" })
+                        ops.push((rel.clone(), WriteOp.Write { bytes: tv.bytes.clone(), executable: tv.executable }))
+                    }
+                    .Rej => {
+                        has_unresolved_conflict = true
+                        let rej_rel = "$rel.zpkg.rej"
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.AddAddConflict, unified_diff: u, rej_path: rej_rel.clone() })
+                        ops.push((rel.clone(), WriteOp.WriteRej { rej_path: rej_rel, rej_bytes: tv.bytes.clone() }))
+                    }
+                    .Inline => {
+                        has_unresolved_conflict = true
+                        warnings.push("add/add conflict in '$rel' (exists locally with different content)")
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.AddAddConflict, unified_diff: u, rej_path: "" })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Apply file operations if requested and not dry-run
+    let updated_entry = entry.clone()
+    if apply_changes && !opts.dry_run {
+        for op_pair in ops {
+            let rel = op_pair.0
+            let dest = std.path.join(project_dir, rel)
+            match op_pair.1 {
+                .None => {}
+                .Write { bytes, executable } => {
+                    zpkg.scaffold.write_file_bytes(dest, bytes.view_of(), executable)?
+                }
+                .Delete => {
+                    let _ = try std.sys.Fs.remove(dest)
+                }
+                .WriteRej { rej_path, rej_bytes } => {
+                    let rej_full = std.path.join(project_dir, rej_path)
+                    zpkg.scaffold.write_file_bytes(rej_full, rej_bytes.view_of(), false)?
+                }
+            }
+        }
+        if !two_way {
+            let new_snap_digest = zpkg.source.save_snapshot(cfg, new_snap)?
+            updated_entry = zpkg.manifest.AppliedEntry {
+                id: entry.id.clone(),
+                kind: entry.kind,
+                source: entry.source.clone(),
+                tap: entry.tap.clone(),
+                ref_name: new_ref.clone(),
+                rev: new_rev.clone(),
+                subdir: entry.subdir.clone(),
+                stack_version: target_composed.root_manifest.version.clone(),
+                base_snapshot: new_snap_digest,
+                answers: target_composed.root_answers.clone(),
+                layers: target_composed.layers.clone(),
+                files: move new_tracked,
+            }
+        }
+    }
+
+    let drift_rec = EntryDrift {
+        id: entry.id.clone(),
+        old_ref: entry.ref_name.clone(),
+        new_ref,
+        old_rev: entry.rev.clone(),
+        new_rev,
+        two_way_fallback: two_way,
+        files: drifts,
+        warnings,
+    }
+    (drift_rec, updated_entry, target_composed.hooks, has_unresolved_conflict)
+}
+
+pub fn run_diff(
+    project_dir: str,
+    id_opt: Option<str>,
+    opts: UpdateOptions,
+    cfg: zpkg.config.GlobalConfig,
+) -> Vec<EntryDrift> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let (_, lock) = load_project_lock_file(project_dir)?
+    let indices = select_entry_indices(lock, id_opt, opts)?
+    let out: Vec<EntryDrift> = []
+    provide { std.sys.Stdio.Null } {
+        for idx in indices {
+            let entry = lock.applied[idx].clone()
+            let (edrift, _, _, _) = plan_and_optionally_apply_entry(project_dir, entry, opts, cfg, false)?
+            out.push(edrift)
+        }
+    }
+    out
+}
+
+pub fn run_update(
+    project_dir: str,
+    id_opt: Option<str>,
+    opts: UpdateOptions,
+    cfg: zpkg.config.GlobalConfig,
+) -> UpdateReport needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let (lock_path, lock) = load_project_lock_file(project_dir)?
+    let indices = select_entry_indices(lock, id_opt, opts)?
+
+    let entries_out: Vec<EntryDrift> = []
+    let all_commands: Vec<zpkg.scaffold.CommandAction> = []
+    let any_conflicts = false
+    let updated_applied = lock.applied.clone()
+
+    for idx in indices {
+        let entry = updated_applied[idx].clone()
+        let (edrift, new_entry, hooks, entry_conflicts) = plan_and_optionally_apply_entry(project_dir, entry, opts, cfg, true)?
+        if entry_conflicts {
+            any_conflicts = true
+        }
+        let _ = try std.Vec.replace(mut updated_applied, idx, move new_entry)
+
+        // Post-update hooks (skipped when unresolved conflicts exist unless --force)
+        let hook_warnings: Vec<str> = []
+        if !entry_conflicts || opts.force {
+            zpkg.scaffold.execute_hooks_for_phase(
+                hooks,
+                zpkg.manifest.HookPhase.PostUpdate,
+                project_dir,
+                opts.dry_run,
+                opts.trust,
+                opts.no_hooks,
+                opts.yes,
+                opts.json_mode,
+                mut all_commands,
+                mut hook_warnings,
+            )?
+        }
+        let final_warnings = edrift.warnings
+        for hw in hook_warnings {
+            final_warnings.push(hw.clone())
+        }
+        entries_out.push(EntryDrift {
+            warnings: final_warnings,
+            ..edrift
+        })
+    }
+
+    if !opts.dry_run {
+        let new_lock = zpkg.manifest.ProjectLock {
+            schema_version: lock.schema_version,
+            project_name: lock.project_name.clone(),
+            applied: move updated_applied,
+        }
+        let encoded = zpkg.manifest.encode_project_lock(new_lock)
+        zpkg.scaffold.write_file_bytes(lock_path, std.bytes.of_str(encoded).view_of(), false)?
+    }
+
+    UpdateReport {
+        entries: entries_out,
+        has_conflicts: any_conflicts,
+        dry_run: opts.dry_run,
+        commands: all_commands,
+    }
+}

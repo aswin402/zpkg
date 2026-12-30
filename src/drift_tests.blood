@@ -1,0 +1,331 @@
+namespace zpkg.drift
+
+priv fn wfile(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(p) {
+        std.sys.Fs.make_dir_all(p)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn init_git(dir: str) needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = zpkg.source.git_run(["init", "-b", "main"], dir)?
+    let _ = zpkg.source.git_run(["config", "user.email", "t@zpkg.local"], dir)?
+    let _ = zpkg.source.git_run(["config", "user.name", "zpkg-test"], dir)?
+}
+
+priv fn commit_all(dir: str, msg: str) -> str needs { std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let _ = zpkg.source.git_run(["add", "-A"], dir)?
+    let _ = zpkg.source.git_run(["commit", "-m", msg.clone()], dir)?
+    zpkg.source.git_run(["rev-parse", "HEAD"], dir)?.trim()
+}
+
+test "3-way update preserves non-overlapping local edit while applying upstream fix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_3way_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let repo = tmp.join("stack_repo")?
+        init_git(repo)?
+        wfile(std.path.join(repo, "stack.toml"), """
+name = "demo"
+version = "0.1.0"
+[[vars]]
+name = "project_name"
+default = "app"
+""")?
+        wfile(std.path.join(repo, "template/app.txt"), "line 1: {{ project_name }}\nline 2: keep\nline 3: keep\nline 4: keep\nline 5: old_upstream\n")?
+        let _ = commit_all(repo, "v0.1.0")?
+        let _ = zpkg.source.git_run(["tag", "v0.1.0"], repo)?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let vars = std.OrderedMap.new<str, str>()
+        vars.insert("project_name", "my_app")
+        let _ = zpkg.scaffold.run_new(
+            .Some("git+file://$repo#v0.1.0"),
+            .Some(proj.clone()),
+            zpkg.scaffold.ScaffoldOptions { vars: move vars, yes: true },
+            cfg,
+        )?
+
+        // Local user edits line 1
+        wfile(std.path.join(proj, "app.txt"), "line 1: CUSTOM_LOCAL_HEADER\nline 2: keep\nline 3: keep\nline 4: keep\nline 5: old_upstream\n")?
+
+        // Upstream updates line 5 and tags v0.2.0
+        wfile(std.path.join(repo, "stack.toml"), """
+name = "demo"
+version = "0.2.0"
+[[vars]]
+name = "project_name"
+default = "app"
+""")?
+        wfile(std.path.join(repo, "template/app.txt"), "line 1: {{ project_name }}\nline 2: keep\nline 3: keep\nline 4: keep\nline 5: NEW_UPSTREAM_FIX\n")?
+        let rev2 = commit_all(repo, "v0.2.0")?
+        let _ = zpkg.source.git_run(["tag", "v0.2.0"], repo)?
+
+        let rep = run_update(proj, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        assert !rep.has_conflicts
+        assert rep.entries.len() == 1
+        assert rep.entries[0].new_ref == "v0.2.0"
+        assert rep.entries[0].new_rev == rev2
+
+        let merged = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "app.txt"))?)?
+        assert merged.contains("CUSTOM_LOCAL_HEADER")
+        assert merged.contains("NEW_UPSTREAM_FIX")
+        assert !merged.contains("old_upstream")
+
+        let lock = zpkg.manifest.parse_project_lock(std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "zpkg.json"))?)?, "zpkg.json")?
+        assert lock.applied[0].ref_name == "v0.2.0"
+        assert lock.applied[0].rev == rev2
+    }
+}
+
+test "3-way update advances floating external composed layer even when root rev is unchanged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_float_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let layer_repo = tmp.join("layer_repo")?
+        init_git(layer_repo)?
+        wfile(std.path.join(layer_repo, "stack.toml"), "name = \"ext-layer\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        wfile(std.path.join(layer_repo, "template/layer.txt"), "layer v1\n")?
+        let lrev1 = commit_all(layer_repo, "layer v1")?
+
+        let root_repo = tmp.join("root_repo")?
+        init_git(root_repo)?
+        wfile(std.path.join(root_repo, "stack.toml"), """
+name = "root"
+version = "0.1.0"
+[[layers]]
+source = "git+file://$layer_repo"
+""")?
+        wfile(std.path.join(root_repo, "template/root.txt"), "root v1\n")?
+        let rrev1 = commit_all(root_repo, "root v1")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(
+            .Some("git+file://$root_repo#main"),
+            .Some(proj.clone()),
+            zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true },
+            cfg,
+        )?
+
+        // Update ONLY the external layer repo; root_repo stays at rrev1
+        wfile(std.path.join(layer_repo, "template/layer.txt"), "layer v2\n")?
+        let lrev2 = commit_all(layer_repo, "layer v2")?
+        assert lrev2 != lrev1
+
+        let rep = run_update(proj, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        assert !rep.has_conflicts
+        assert rep.entries[0].new_rev == rrev1
+        let layer_txt = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "layer.txt"))?)?
+        assert layer_txt == "layer v2\n"
+        let lock = zpkg.manifest.parse_project_lock(std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "zpkg.json"))?)?, "zpkg.json")?
+        assert lock.applied[0].layers[0].rev == lrev2
+    }
+}
+
+test "conflicting edit respects inline, rej, keep-local, and take-upstream modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_conf_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let repo = tmp.join("repo")?
+        init_git(repo)?
+        wfile(std.path.join(repo, "stack.toml"), "name = \"c\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(repo, "template/f.txt"), "base line\n")?
+        let _ = commit_all(repo, "v1")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let p_inline = tmp.join("p_inline")?
+        let p_rej = tmp.join("p_rej")?
+        let p_keep = tmp.join("p_keep")?
+        let p_take = tmp.join("p_take")?
+
+        for p in [p_inline.clone(), p_rej.clone(), p_keep.clone(), p_take.clone()] {
+            let _ = zpkg.scaffold.run_new(.Some("git+file://$repo#main"), .Some(p.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+            wfile(std.path.join(p, "f.txt"), "local edit\n")?
+        }
+
+        // Upstream modifies same line
+        wfile(std.path.join(repo, "template/f.txt"), "upstream edit\n")?
+        let _ = commit_all(repo, "v2")?
+
+        // 1. Inline
+        let r1 = run_update(p_inline, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), conflict: ConflictMode.Inline, yes: true }, cfg)?
+        assert r1.has_conflicts
+        let t1 = std.text.from_utf8(std.sys.Fs.read(std.path.join(p_inline, "f.txt"))?)?
+        assert t1.contains("<<<<<<< local")
+        assert t1.contains(">>>>>>> upstream")
+
+        // 2. Rej
+        let r2 = run_update(p_rej, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), conflict: ConflictMode.Rej, yes: true }, cfg)?
+        assert r2.has_conflicts
+        assert std.text.from_utf8(std.sys.Fs.read(std.path.join(p_rej, "f.txt"))?)? == "local edit\n"
+        assert std.sys.Fs.exists(std.path.join(p_rej, "f.txt.zpkg.rej"))?
+
+        // 3. KeepLocal
+        let r3 = run_update(p_keep, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), conflict: ConflictMode.KeepLocal, yes: true }, cfg)?
+        assert !r3.has_conflicts
+        assert std.text.from_utf8(std.sys.Fs.read(std.path.join(p_keep, "f.txt"))?)? == "local edit\n"
+
+        // 4. TakeUpstream
+        let r4 = run_update(p_take, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), conflict: ConflictMode.TakeUpstream, yes: true }, cfg)?
+        assert !r4.has_conflicts
+        assert std.text.from_utf8(std.sys.Fs.read(std.path.join(p_take, "f.txt"))?)? == "upstream edit\n"
+    }
+}
+
+test "missing local snapshot cache falls back to git rev re-render" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_nosnap_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let repo = tmp.join("repo")?
+        init_git(repo)?
+        wfile(std.path.join(repo, "stack.toml"), "name = \"s\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(repo, "template/a.txt"), "top\nmid1\nmid2\nmid3\nbottom_old\n")?
+        let _ = commit_all(repo, "v1")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some("git+file://$repo#main"), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // Wipe local snapshot cache to simulate a fresh machine!
+        std.sys.Fs.remove_tree(cfg.snapshots_dir())?
+
+        wfile(std.path.join(proj, "a.txt"), "top_local\nmid1\nmid2\nmid3\nbottom_old\n")?
+        wfile(std.path.join(repo, "template/a.txt"), "top\nmid1\nmid2\nmid3\nbottom_new\n")?
+        let _ = commit_all(repo, "v2")?
+
+        let rep = run_update(proj, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        assert !rep.has_conflicts
+        assert !rep.entries[0].two_way_fallback
+        let merged = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "a.txt"))?)?
+        assert merged.contains("top_local")
+        assert merged.contains("bottom_new")
+    }
+}
+
+test "missing local snapshot for local-dir stack warns and falls back safely to 2-way" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_2way_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let sdir = tmp.join("local_stack")?
+        wfile(std.path.join(sdir, "stack.toml"), "name = \"loc\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(sdir, "template/a.txt"), "v1\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some(sdir.clone()), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // Wipe snapshots for local-dir stack
+        std.sys.Fs.remove_tree(cfg.snapshots_dir())?
+        wfile(std.path.join(proj, "a.txt"), "user custom\n")?
+        wfile(std.path.join(sdir, "template/a.txt"), "v2\n")?
+
+        let rep = run_update(proj, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        assert rep.entries[0].two_way_fallback
+        assert !rep.entries[0].warnings.is_empty()
+        // Must NOT clobber user's local file in 2-way fallback!
+        assert std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "a.txt"))?)? == "user custom\n"
+    }
+}
+
+test "standalone apply json_merge and append entries update cleanly without clobbering user edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_ov_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let brick = tmp.join("brick")?
+        wfile(std.path.join(brick, "stack.toml"), """
+name = "tools"
+version = "0.1.0"
+kind = "layer"
+[[files]]
+glob = "package.json"
+merge = "json_merge"
+[[files]]
+glob = ".gitignore"
+merge = "append"
+""")?
+        wfile(std.path.join(brick, "template/package.json"), r#"{"scripts": {"lint": "eslint .", "old": "echo 1"}}"#)?
+        wfile(std.path.join(brick, "template/.gitignore"), ".old-cache/\n.brick-tmp/\n")?
+
+        let proj = tmp.join("proj")?
+        wfile(std.path.join(proj, "package.json"), r#"{"name": "app", "scripts": {"dev": "vite"}}"#)?
+        wfile(std.path.join(proj, ".gitignore"), "node_modules/\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let _ = zpkg.scaffold.run_apply(brick.clone(), proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // User adds their own script + gitignore line
+        wfile(std.path.join(proj, "package.json"), r#"{"name": "app", "scripts": {"dev": "vite", "lint": "eslint .", "old": "echo 1", "custom": "my-cmd"}}"#)?
+        wfile(std.path.join(proj, ".gitignore"), "node_modules/\n.old-cache/\n.brick-tmp/\n.user-local/\n")?
+
+        // Brick updates to v0.2.0: changes lint, removes old, adds fmt; removes .old-cache/, adds .new-cache/
+        wfile(std.path.join(brick, "stack.toml"), """
+name = "tools"
+version = "0.2.0"
+kind = "layer"
+[[files]]
+glob = "package.json"
+merge = "json_merge"
+[[files]]
+glob = ".gitignore"
+merge = "append"
+""")?
+        wfile(std.path.join(brick, "template/package.json"), r#"{"scripts": {"lint": "biome check .", "fmt": "biome format ."}}"#)?
+        wfile(std.path.join(brick, "template/.gitignore"), ".brick-tmp/\n.new-cache/\n")?
+
+        let rep = run_update(proj, .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        assert !rep.has_conflicts
+
+        let pkg = std.json.Value.parse(std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, "package.json"))?)?)?
+        let .Some(sc) = pkg.get_view("scripts") else { assert false; return }
+        let .Some(v_dev) = sc.get_view("dev") else { assert false; return }
+        let .Some(v_cus) = sc.get_view("custom") else { assert false; return }
+        let .Some(v_lnt) = sc.get_view("lint") else { assert false; return }
+        let .Some(v_fmt) = sc.get_view("fmt") else { assert false; return }
+        assert v_dev.as_str() == .Some("vite")
+        assert v_cus.as_str() == .Some("my-cmd")
+        assert v_lnt.as_str() == .Some("biome check .")
+        assert v_fmt.as_str() == .Some("biome format .")
+        assert sc.get_view("old").is_none()
+
+        let gi = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj, ".gitignore"))?)?
+        assert gi.contains("node_modules/")
+        assert gi.contains(".user-local/")
+        assert gi.contains(".brick-tmp/")
+        assert gi.contains(".new-cache/")
+        assert !gi.contains(".old-cache/")
+    }
+}
+
+test "multi-entry diff/update rejects --ref or --var without explicit id" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_ambig_")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let s1 = tmp.join("s1")?
+        let s2 = tmp.join("s2")?
+        wfile(std.path.join(s1, "stack.toml"), "name = \"s1\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(s1, "template/a.txt"), "a")?
+        wfile(std.path.join(s2, "stack.toml"), "name = \"s2\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        wfile(std.path.join(s2, "template/b.txt"), "b")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some(s1), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = zpkg.scaffold.run_apply(s2, proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        let res = try run_diff(proj, .None, UpdateOptions { ref_override: .Some("v2"), vars: std.OrderedMap.new<str, str>() }, cfg)
+        match res {
+            .Err(zpkg.error.ZpkgError.Ambiguous { .. }) => assert true,
+            _ => assert false,
+        }
+    }
+}
