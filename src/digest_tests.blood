@@ -1,0 +1,23 @@
+namespace zpkg.digest
+
+test "blake3_hex returns prefixed 64-char lowercase digest" {
+    let empty = blake3_hex([])
+    assert empty.starts_with("blake3:")
+    assert empty.len() == 71
+    assert empty == "blake3:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+}
+
+test "cache_key is deterministic 24-char hex" {
+    let k1 = cache_key("https://github.com/a/b.git")
+    let k2 = cache_key("https://github.com/a/b.git")
+    let k3 = cache_key("https://github.com/a/c.git")
+    assert k1 == k2
+    assert k1 != k3
+    assert k1.len() == 24
+}
+
+test "ZpkgError message and code" {
+    let e = zpkg.error.ZpkgError.PathTraversal { path: "../evil" }
+    assert e.code() == "path_traversal"
+    assert e.message().contains("../evil")
+}

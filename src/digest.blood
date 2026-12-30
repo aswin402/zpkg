@@ -1,0 +1,46 @@
+namespace zpkg.digest
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        87u8 + n
+    }
+}
+
+pub fn hex_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn blake3_raw_hex(bytes: [u8]) -> str {
+    let h = std.hash.blake3(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b = h[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    let raw = blake3_raw_hex(bytes)
+    "blake3:$raw"
+}
+
+pub fn cache_key(text: str) -> str {
+    let data = std.bytes.of_str(text)
+    let h = std.hash.blake3(data.view_of())
+    let out = std.bytes.Bytes.with_capacity(24)
+    for i in 0..12u64 {
+        let b = h[i]
+        out.push_byte(hex_nibble(b >> 4u8))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

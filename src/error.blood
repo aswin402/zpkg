@@ -1,0 +1,61 @@
+namespace zpkg.error
+
+@derive(std.Eq, std.Show)
+pub enum ZpkgError {
+    InvalidSource { msg: str },
+    InvalidManifest { path: str, msg: str },
+    TemplateError { file: str, line: u64, msg: str },
+    PathTraversal { path: str },
+    SymlinkRejected { path: str },
+    LayerCycle { trace: str },
+    TapError { msg: str },
+    GitError { cmd: str, stderr: str },
+    OfflineMiss { msg: str },
+    Ambiguous { msg: str },
+    ConflictRefused { paths: Vec<str> },
+    HookFailed { name: str, code: u8, stderr: str },
+    Io { msg: str },
+}
+
+pub fn ZpkgError.code(e: ZpkgError) -> str {
+    match e {
+        .InvalidSource { .. } => "invalid_source",
+        .InvalidManifest { .. } => "invalid_manifest",
+        .TemplateError { .. } => "template_error",
+        .PathTraversal { .. } => "path_traversal",
+        .SymlinkRejected { .. } => "symlink_rejected",
+        .LayerCycle { .. } => "layer_cycle",
+        .TapError { .. } => "tap_error",
+        .GitError { .. } => "git_error",
+        .OfflineMiss { .. } => "offline_miss",
+        .Ambiguous { .. } => "ambiguous",
+        .ConflictRefused { .. } => "conflict_refused",
+        .HookFailed { .. } => "hook_failed",
+        .Io { .. } => "io_error",
+    }
+}
+
+pub fn ZpkgError.message(e: ZpkgError) -> str {
+    match e {
+        .InvalidSource { msg } => "invalid source: $msg",
+        .InvalidManifest { path, msg } => "invalid manifest '$path': $msg",
+        .TemplateError { file, line, msg } => "template error in $file:$line: $msg",
+        .PathTraversal { path } => "unsafe template path escapes target directory: $path",
+        .SymlinkRejected { path } => "symlink rejected inside template directory: $path",
+        .LayerCycle { trace } => "circular layer dependency detected: $trace",
+        .TapError { msg } => "tap error: $msg",
+        .GitError { cmd, stderr } => "git command failed ($cmd): $stderr",
+        .OfflineMiss { msg } => "offline cache miss: $msg",
+        .Ambiguous { msg } => "ambiguous reference: $msg",
+        .ConflictRefused { paths } => {
+            let joined = std.text.join(paths, ", ")
+            "refusing to overwrite existing files without --force: $joined"
+        }
+        .HookFailed { name, code, stderr } => "hook '$name' failed with exit code $code: $stderr",
+        .Io { msg } => "I/O error: $msg",
+    }
+}
+
+pub fn io_err(context: str, err: std.sys.IoError) -> ZpkgError {
+    ZpkgError.Io { msg: "$context: $err" }
+}
