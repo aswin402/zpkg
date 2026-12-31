@@ -479,3 +479,56 @@ candidates = [
         assert show_s.contains("npm install")
     }
 }
+
+test "mcp zpkg_remove respects read-only, root jail, dry_run, and cleanly removes an applied layer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_remove_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let ws = tmp.join("ws")?
+        let proj = std.path.join(ws, "app")
+        let base_s = tmp.join("base")?
+        let layer_s = tmp.join("layer")?
+        wmcp(std.path.join(base_s, "stack.toml"), "name = \"base\"\nversion = \"0.1.0\"\n")?
+        wmcp(std.path.join(base_s, "template/a.txt"), "a\n")?
+        wmcp(std.path.join(layer_s, "stack.toml"), "name = \"cache\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        wmcp(std.path.join(layer_s, "template/cache.ts"), "export const c = 1;\n")?
+
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        let _ = zpkg.scaffold.run_new(.Some(base_s), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = zpkg.scaffold.run_apply(layer_s, proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // 1. Read-only mode blocks real remove, allows dry_run, and root jail blocks ".."
+        let ro_reqs = init_reqs()
+        ro_reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        ro_reqs.push(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"zpkg_remove","arguments":{"id":"cache","dir":"app"}}}"#)
+        ro_reqs.push(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"zpkg_remove","arguments":{"id":"cache","dir":"app","dry_run":true}}}"#)
+        ro_reqs.push(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"zpkg_remove","arguments":{"id":"cache","dir":"..","dry_run":true}}}"#)
+
+        let (c_ro, resps_ro) = run_mcp_session(
+            ServeOptions { read_only: true, home_opt: .Some(home.clone()), root_dir: .Some(ws.clone()) },
+            ro_reqs,
+        )?
+        assert c_ro == 0u8
+        assert resps_ro.len() == 5
+        assert resps_ro[1].encode().contains("zpkg_remove")
+        assert resps_ro[2].encode().contains("\"isError\":true")
+        assert !resps_ro[3].encode().contains("\"isError\":true")
+        assert resps_ro[3].encode().contains("cache.ts")
+        assert resps_ro[4].encode().contains("\"isError\":true")
+        assert std.sys.Fs.exists(std.path.join(proj, "cache.ts"))?
+
+        // 2. Writable mode executes removal inside --root
+        let rw_reqs = init_reqs()
+        rw_reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zpkg_remove","arguments":{"id":"cache","dir":"app"}}}"#)
+        let (c_rw, resps_rw) = run_mcp_session(
+            ServeOptions { read_only: false, home_opt: .Some(home), root_dir: .Some(ws) },
+            rw_reqs,
+        )?
+        assert c_rw == 0u8
+        assert resps_rw.len() == 2
+        assert !resps_rw[1].encode().contains("\"isError\":true")
+        assert !std.sys.Fs.exists(std.path.join(proj, "cache.ts"))?
+    }
+}

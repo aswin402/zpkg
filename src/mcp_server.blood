@@ -248,6 +248,16 @@ pub fn build_catalog() -> mcp.Catalog fails { zpkg.error.ZpkgError } {
             idempotent: false,
             open_world: true,
         })?,
+        make_tool(ToolSpec {
+            name: "zpkg_remove",
+            title: "Remove Applied Stack or Layer",
+            description: "Safely un-apply a stack or layer from zpkg.json, reversing tracked files, json_merge keys, append lines, empty directories, and zdocs/INDEX.md.",
+            schema_json: r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"Applied stack/layer id to remove"},"dir":{"type":"string","description":"Project directory (default: .)"},"force":{"type":"boolean","description":"Remove even locally modified files or json_merge values"},"dry_run":{"type":"boolean","description":"Preview planned removals without modifying disk"}}}"#,
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: false,
+        })?,
     ]
 
     let resources: Vec<mcp.Resource> = [
@@ -800,6 +810,47 @@ priv fn dispatch_tool_inner(
             }
             return w.finish()
         }
+    }
+
+    if name == "zpkg_remove" {
+        let dry_run = arg_bool(args, "dry_run", false)?
+        if opts.read_only && !dry_run {
+            fail zpkg.error.ZpkgError.InvalidSource {
+                msg: "server is running in --read-only mode; pass dry_run: true to preview or restart zpkg serve without --read-only",
+            }
+        }
+        let cfg = if opts.read_only || dry_run { load_cfg_readonly(opts)? } else { load_cfg_writable(opts)? }
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
+        let id = arg_req_str(args, "id")?
+        let ropts = zpkg.drift.RemoveOptions {
+            force: arg_bool(args, "force", false)?,
+            dry_run,
+            offline: opts.offline,
+        }
+        let rep = zpkg.drift.run_remove(dir, id, ropts, cfg)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("id", rep.id)
+            w.field_str("kind", zpkg.manifest.stack_kind_str(rep.kind))
+            w.field_bool("dry_run", rep.dry_run)
+            w.field_array("files") { mut w =>
+                for f in rep.files {
+                    w.object { mut w =>
+                        w.field_str("path", f.path)
+                        w.field_str("action", zpkg.drift.remove_action_str(f.action))
+                        w.field_str("mode", zpkg.manifest.merge_mode_str(f.mode))
+                    }
+                }
+            }
+            w.field_array("pruned_dirs") { mut w =>
+                for d in rep.pruned_dirs { w.str(d) }
+            }
+            w.field_array("warnings") { mut w =>
+                for warn in rep.warnings { w.str(warn) }
+            }
+        }
+        return w.finish()
     }
 
     fail zpkg.error.ZpkgError.InvalidSource { msg: "unknown tool '$name'" }

@@ -32,7 +32,7 @@ test "cli parses global flags before or after subcommand and rejects unknown sub
         // --version exits 0
         let (vc, vout, _) = run_captured(["--version"])?
         assert vc == 0u8
-        assert vout.contains("0.3.1")
+        assert vout.contains("0.4.0")
 
         // Global flags BEFORE subcommand
         let (c1, o1, _) = run_captured(["--json", "--home", home.clone(), "tap", "list"])?
@@ -412,5 +412,56 @@ default = "hi"
         assert c2 == 0u8
         assert !o2.trim().starts_with("{")
         assert o2.contains("[dry-run]")
+    }
+}
+
+test "cli remove supports dry-run, json output, force, and unknown id errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_remove_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let base_s = tmp.join("base")?
+        let layer_s = tmp.join("layer")?
+        let proj = tmp.join("proj")?
+
+        write_e2e(std.path.join(base_s, "stack.toml"), "name = \"base\"\nversion = \"0.1.0\"\n")?
+        write_e2e(std.path.join(base_s, "template/package.json"), "{\"name\":\"app\",\"dependencies\":{\"a\":\"1\"}}\n")?
+        write_e2e(std.path.join(layer_s, "stack.toml"), """
+name = "extra"
+version = "0.1.0"
+kind = "layer"
+[[files]]
+glob = "package.json"
+merge = "json_merge"
+""")?
+        write_e2e(std.path.join(layer_s, "template/package.json"), "{\"dependencies\":{\"b\":\"2\"}}\n")?
+        write_e2e(std.path.join(layer_s, "template/extra.txt"), "hi\n")?
+
+        let (c_new, _, _) = run_captured(["--home", home.clone(), "new", base_s, proj.clone(), "--yes"])?
+        assert c_new == 0u8
+        let (c_app, _, _) = run_captured(["--home", home.clone(), "apply", layer_s, "--dir", proj.clone(), "--yes"])?
+        assert c_app == 0u8
+
+        // Dry run in human mode
+        let (c_dry, o_dry, _) = run_captured(["--home", home.clone(), "remove", "extra", "--dir", proj.clone(), "--dry-run"])?
+        assert c_dry == 0u8
+        assert o_dry.contains("[dry-run]")
+        assert o_dry.contains("extra.txt")
+        assert std.sys.Fs.exists(std.path.join(proj, "extra.txt"))?
+
+        // Real remove in JSON mode
+        let (c_rm, o_rm, _) = run_captured(["--home", home.clone(), "--json", "remove", "extra", "--dir", proj.clone()])?
+        assert c_rm == 0u8
+        assert o_rm.contains("\"ok\":true")
+        assert o_rm.contains("\"id\":\"extra\"")
+        assert !std.sys.Fs.exists(std.path.join(proj, "extra.txt"))?
+        let pkg = std.sys.Fs.read_text(std.path.join(proj, "package.json"))?
+        assert pkg.contains("\"a\"")
+        assert !pkg.contains("\"b\"")
+
+        // Removing again fails cleanly
+        let (c_miss, _, e_miss) = run_captured(["--home", home, "remove", "extra", "--dir", proj])?
+        assert c_miss != 0u8
+        assert e_miss.contains("extra")
     }
 }

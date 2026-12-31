@@ -47,8 +47,8 @@
       <p>Track applied stacks in <code>zpkg.json</code> with BLAKE3 base snapshots and Git revisions. Run <code>zpkg diff --exit-code</code> in CI and <code>zpkg update</code> to 3-way merge upstream template and <code>zdocs/</code> improvements without clobbering local edits.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Native MCP Server, TUI Picker &amp; Defense-in-Depth</h3>
-      <p>Ships with a 12-tool native <code>pkg/mcp</code> stdio server (<code>zpkg serve --root</code> workspace jail + operator-only <code>--trust</code>), a live <code>pkg/tui</code> fuzzy stack picker (<code>zpkg list -i</code>), <code>zpkg validate</code>, and <code>zpkg doctor</code>.</p>
+      <h3>Native MCP Server, Reversible <code>remove</code> &amp; Defense-in-Depth</h3>
+      <p>Ships with a 13-tool native <code>pkg/mcp</code> stdio server (<code>zpkg serve --root</code> workspace jail + operator-only <code>--trust</code>), safe reversible <code>zpkg remove &lt;id&gt;</code>, a live <code>pkg/tui</code> fuzzy stack picker (<code>zpkg list -i</code>), <code>zpkg validate</code>, and <code>zpkg doctor</code>.</p>
     </td>
   </tr>
 </table>
@@ -100,7 +100,7 @@ zpkg update --dir ./demo-app --yes
 ```
 
 > [!TIP]
-> Pin a specific release or custom directory with `ZPKG_VERSION=v0.3.1 ZPKG_INSTALL_DIR=~/.local/bin curl -fsSL https://raw.githubusercontent.com/aswin402/zpkg/main/install.sh | sh`. Nothing is hardcoded in `zpkg` — remove, fork, or mix your own private/team taps freely.
+> Pin a specific release or custom directory with `ZPKG_VERSION=v0.4.0 ZPKG_INSTALL_DIR=~/.local/bin curl -fsSL https://raw.githubusercontent.com/aswin402/zpkg/main/install.sh | sh`. Nothing is hardcoded in `zpkg` — remove, fork, or mix your own private/team taps freely.
 
 ### For AI Coding Agents & LLMs
 
@@ -126,7 +126,7 @@ Inspect zpkg via package.blood and src/, run `blood test && blood check && blood
 }
 ```
 
-**Structured JSON Automation** *(supported across all 14 CLI subcommands)*:
+**Structured JSON Automation** *(supported across all 15 CLI subcommands)*:
 
 ```sh
 ./zpkg --json doctor
@@ -135,6 +135,7 @@ Inspect zpkg via package.blood and src/, run `blood test && blood check && blood
 ./zpkg --json docs search Pitfalls --dir ./demo-app
 ./zpkg --json diff --dir ./demo-app --exit-code
 ./zpkg --json update --dir ./demo-app --conflict rej --yes
+./zpkg --json remove redis-cache --dir ./demo-app --dry-run
 ```
 
 ---
@@ -151,7 +152,7 @@ flowchart LR
 
 | Stage | Module | Strategy |
 | :--- | :---: | :--- |
-| CLI, MCP & TUI Surfaces | `src/cli_args.blood`, `src/mcp_server.blood`, `src/tui_picker.blood` | Typed CLI spec (14 commands), `pkg/mcp.stdio` server (`Stdio.Null` isolation, `--root` symlink-aware jail), `pkg/tui` picker with `text_untrusted` |
+| CLI, MCP & TUI Surfaces | `src/cli_args.blood`, `src/mcp_server.blood`, `src/tui_picker.blood` | Typed CLI spec (15 commands), `pkg/mcp.stdio` server (`Stdio.Null` isolation, `--root` symlink-aware jail), `pkg/tui` picker with `text_untrusted` |
 | `zdocs/` & Project Context | `src/zdocs.blood` | Auto-maintained `zdocs/INDEX.md` preserving `<!-- zpkg:local -->`, fuzzy topic search (`pkg/fuzzy`), folded multi-entry `[context]` brief |
 | Validation & Diagnostics | `src/validate.blood`, `src/doctor.blood` | Offline stack/catalog dry-composition & CommonMark `zdocs/` link validator, bounded 5s tool probes (`git`/`sh`), read-only home/tap/lock/`zdocs/` health checks |
 | Source & Tap Resolution | `src/source_parse.blood`, `src/source.blood`, `src/tap.blood` | Strict scheme allowlist, immutable per-commit Git trees, fuzzy catalog search (`pkg/fuzzy`) |
@@ -196,6 +197,7 @@ Global flags (accepted before or after any subcommand): `--json`, `--offline`, `
 | `zpkg show <SOURCE>` | Inspect stack metadata, layers, variables, planned files, installers, hooks, and trust status |
 | `zpkg diff [ID]` | Show 3-way drift against upstream templates (`--dir`, `--ref`, `--prerelease`, `--var`, `--exit-code`) |
 | `zpkg update [ID]` | Non-destructive 3-way merge upgrade (`--dir`, `--ref`, `--prerelease`, `--var`, `--conflict inline\|rej\|keep-local\|take-upstream`, `--force`, `--dry-run`, `--trust`, `--no-hooks`, `--yes`) |
+| `zpkg remove <ID>` | Safely un-apply a stack or layer recorded in `zpkg.json`, reversing owned files, `json_merge` keys, `append` lines, empty directories, and `zdocs/INDEX.md` (`--dir`, `--force`, `--dry-run`) |
 | `zpkg init-stack <NAME>` | Generate a starter `stack.toml` (with `[docs]`/`[context]`), `template/README.md`, and Blood-style `template/zdocs/` (`--kind project\|layer`, `--dir`) |
 | `zpkg tap add\|list\|update\|remove` | Manage decentralized Git or local stack catalogs (`--trusted` on `add`) |
 | `zpkg cache list\|clean` | Inspect or prune cached Git repos and BLAKE3 base snapshots (`--repos`, `--snapshots`, `--all`, `--force`, `--dir`) |
@@ -229,6 +231,7 @@ Start with `zpkg serve --root /path/to/workspace` (add `--read-only` to disallow
 | Tool | `zpkg_new` | Mutating (`dry_run` supported) | Scaffold a project from `source` into `target_dir` (jailed inside `--root`) |
 | Tool | `zpkg_apply` | Mutating (`dry_run` supported) | Apply a composable layer/brick onto an existing `dir` (jailed inside `--root`) |
 | Tool | `zpkg_update` | Mutating (`dry_run` supported) | Perform a 3-way merge upgrade on an existing `dir` (jailed inside `--root`) |
+| Tool | `zpkg_remove` | Mutating (`dry_run` supported) | Safely un-apply a stack or layer recorded in `zpkg.json` inside `dir` (jailed inside `--root`) |
 | Resource | `zpkg://config` | Read-only | Read current `config.toml` settings and active `--root` without mutating disk |
 | Resource | `zpkg://taps` | Read-only | Read registered tap metadata and indexed stack listings |
 | Resource | `zpkg://context` | Read-only | Read merged project context brief JSON for the active workspace root |
@@ -353,6 +356,7 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 - [x] `v0.2.0` — Environment & project diagnostics (`zpkg doctor`), native Blood `pkg/mcp` stdio server (`zpkg serve`), interactive `pkg/tui` fuzzy stack picker (`zpkg list -i` / `zpkg new`), operator-only MCP trust hardening, and 93 offline tests
 - [x] `v0.3.0` — Composable Blood-style `zdocs/` knowledge packs (`zpkg docs` + auto-maintained `zdocs/INDEX.md`), declarative `[context]` project briefs (`zpkg context`), offline `zpkg validate` + `doctor` `zdocs/` health checks, MCP `docs`/`context` primitives + `--root` workspace jail, and 110 offline tests
 - [x] `v0.3.1` — Deep-audit hardening (126 offline tests, zero lint warnings, zero hardcoded toolchains), single-command SHA-256-verified `install.sh`, GitHub Actions CI & multi-platform native releases, and companion curated tap [`aswin402/zpkg-stacks`](https://github.com/aswin402/zpkg-stacks)
+- [x] `v0.4.0` — Reversible `zpkg remove <id>` CLI command + `zpkg_remove` 13th MCP tool (atomic conflict checks, recursive nested `json_merge` key removal, line-accurate `append` reversal, safe empty-dir pruning, and `zdocs/INDEX.md` resync), Node-24-ready GitHub Actions CI/Release upgrades, and 131 offline tests
 - [ ] `Next` — Companion `zgraph` native codegraph project and Windows prebuilt release evaluation
 
 **Contributing:** Fork the repo, create a feature branch (`feat/your-change`), add offline tests, verify `blood test && blood check && blood lint`, and open a pull request.
@@ -387,7 +391,7 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 [release-url]: https://github.com/aswin402/zpkg/releases
 [ci-shield]: https://img.shields.io/github/actions/workflow/status/aswin402/zpkg/ci.yml?style=for-the-badge&labelColor=0d090a&color=ff8c42&label=CI
 [ci-url]: https://github.com/aswin402/zpkg/actions
-[tests-shield]: https://img.shields.io/badge/TESTS-126_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
+[tests-shield]: https://img.shields.io/badge/TESTS-131_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
 [changelog-url]: ./CHANGELOG.md
 [stars-shield]: https://img.shields.io/github/stars/aswin402/zpkg?style=for-the-badge&labelColor=0d090a&color=ffd07b
 [stars-url]: https://github.com/aswin402/zpkg/stargazers

@@ -34,7 +34,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Ensure Clang 16+ on Linux
         if: runner.os == 'Linux'
@@ -47,7 +47,7 @@ jobs:
 
       - name: Cache Blood toolchain
         id: cache-blood
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/blood
           key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.blood_host }}

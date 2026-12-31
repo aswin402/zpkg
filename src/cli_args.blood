@@ -1,6 +1,6 @@
 namespace zpkg.cli_args
 
-pub const ZPKG_VERSION: str = "0.3.1"
+pub const ZPKG_VERSION: str = "0.4.0"
 
 priv fn flag_attrs(long_name: str, short_name: str, help_txt: str) -> cli.Attrs {
     cli.Attrs {
@@ -30,6 +30,7 @@ priv struct CmdIds {
     show_cmd: cli.CmdId,
     diff_cmd: cli.CmdId,
     update_cmd: cli.CmdId,
+    remove_cmd: cli.CmdId,
     init_stack_cmd: cli.CmdId,
     tap_cmd: cli.CmdId,
     tap_add_cmd: cli.CmdId,
@@ -128,7 +129,14 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, update_cmd, "no_hooks", cli.Kind.Flag, flag_attrs("no-hooks", "", "Skip post_update hooks"))
     let _ = cli.arg(mut s, update_cmd, "yes", cli.Kind.Flag, flag_attrs("yes", "y", "Accept defaults without interactive prompts"))
 
-    // 7. init-stack
+    // 7. remove
+    let remove_cmd = cli.sub(mut s, cli.ROOT_CMD, "remove", "Safely un-apply a stack or layer recorded in zpkg.json")
+    let _ = cli.arg(mut s, remove_cmd, "id", cli.Kind.One, pos_attrs("ID", "Applied stack/layer id to remove"))
+    let _ = cli.arg(mut s, remove_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+    let _ = cli.arg(mut s, remove_cmd, "force", cli.Kind.Flag, flag_attrs("force", "", "Remove even locally modified files or json_merge values"))
+    let _ = cli.arg(mut s, remove_cmd, "dry_run", cli.Kind.Flag, flag_attrs("dry-run", "", "Preview planned file removals and overlay reversals without writing"))
+
+    // 8. init-stack
     let init_stack_cmd = cli.sub(mut s, cli.ROOT_CMD, "init-stack", "Create a starter stack.toml and template/ directory")
     let _ = cli.arg(mut s, init_stack_cmd, "name", cli.Kind.One, pos_attrs("NAME", "Name for the new stack"))
     let _ = cli.arg(mut s, init_stack_cmd, "kind", cli.Kind.Maybe, opt_attrs("kind", "", "KIND", "Stack kind: project (default) or layer"))
@@ -205,6 +213,7 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
         show_cmd,
         diff_cmd,
         update_cmd,
+        remove_cmd,
         init_stack_cmd,
         tap_cmd,
         tap_add_cmd,
@@ -889,6 +898,53 @@ priv fn dispatch_matched(
         }
         if rep.has_conflicts {
             return 3u8
+        }
+        return 0u8
+    }
+
+    if sub == ids.remove_cmd {
+        let proj_dir = m_opt(m, ids.remove_cmd, "dir") ?? "."
+        let id = m_opt(m, ids.remove_cmd, "id") ?? ""
+        let opts = zpkg.drift.RemoveOptions {
+            force: m_flag(m, ids.remove_cmd, "force"),
+            dry_run: m_flag(m, ids.remove_cmd, "dry_run"),
+            offline,
+        }
+        let rep = zpkg.drift.run_remove(proj_dir, id, opts, cfg)?
+        if json_mode {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_bool("ok", true)
+                w.field_str("id", rep.id)
+                w.field_str("kind", zpkg.manifest.stack_kind_str(rep.kind))
+                w.field_bool("dry_run", rep.dry_run)
+                w.field_array("files") { mut w =>
+                    for f in rep.files {
+                        w.object { mut w =>
+                            w.field_str("path", f.path)
+                            w.field_str("action", zpkg.drift.remove_action_str(f.action))
+                            w.field_str("mode", zpkg.manifest.merge_mode_str(f.mode))
+                        }
+                    }
+                }
+                w.field_array("pruned_dirs") { mut w =>
+                    for d in rep.pruned_dirs { w.str(d) }
+                }
+                w.field_array("warnings") { mut w =>
+                    for warn in rep.warnings { w.str(warn) }
+                }
+            }
+            write_stdout_line(w.finish())
+        } else {
+            let prefix = if rep.dry_run { "[dry-run] " } else { "" }
+            write_stdout_line("${prefix}Removed '${rep.id}' (${zpkg.manifest.stack_kind_str(rep.kind)}):")
+            for warn in rep.warnings { std.sys.Stdio.eprintln("  warning: $warn") }
+            for f in rep.files {
+                write_stdout_line("  [${zpkg.drift.remove_action_str(f.action)}] ${f.path}")
+            }
+            for d in rep.pruned_dirs {
+                write_stdout_line("  [pruned_dir] $d")
+            }
         }
         return 0u8
     }

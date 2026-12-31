@@ -208,8 +208,26 @@ priv fn merge_json_3way_at(
                         }
                     }
                     (.Some(bv), .None) => {
-                        if json_eq_semantic(lv, bv) || prefer_upstream {
-                            // Upstream removed unchanged key (or take-upstream) -> omit
+                        if json_eq_semantic(lv, bv) {
+                            // Upstream removed unchanged key -> omit
+                        } else if bv.is_object() && lv.is_object() {
+                            let merged_nested = merge_json_3way_at(
+                                kpath,
+                                bv,
+                                lv,
+                                std.json.object().finish(),
+                                prefer_upstream,
+                                mut conflicts,
+                            )
+                            let is_empty_obj = match merged_nested {
+                                .Object { keys: mk, .. } => mk.len() == 0,
+                                _ => false,
+                            }
+                            if !is_empty_obj {
+                                out.push(k, merged_nested)
+                            }
+                        } else if prefer_upstream {
+                            // Take-upstream removes locally modified non-object key
                         } else {
                             conflicts.push(kpath)
                             out.push(k, lv)
@@ -1146,5 +1164,373 @@ pub fn run_update(
         has_conflicts: any_conflicts,
         dry_run: opts.dry_run,
         commands: all_commands,
+    }
+}
+
+// ── Safe, reversible `zpkg remove <id>` ──────────────────────────────────
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RemoveFileAction {
+    Deleted,
+    Updated,
+    AlreadyAbsent,
+    KeptModified,
+    KeptShared,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RemoveFileResult {
+    pub path: str,
+    pub action: RemoveFileAction,
+    pub mode: zpkg.manifest.MergeMode,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RemoveOptions {
+    pub force: bool = false,
+    pub dry_run: bool = false,
+    pub offline: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RemoveReport {
+    pub id: str,
+    pub kind: zpkg.manifest.StackKind,
+    pub dry_run: bool,
+    pub files: Vec<RemoveFileResult>,
+    pub pruned_dirs: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+pub fn remove_action_str(a: RemoveFileAction) -> str {
+    match a {
+        .Deleted => "deleted",
+        .Updated => "updated",
+        .AlreadyAbsent => "already_absent",
+        .KeptModified => "kept_modified",
+        .KeptShared => "kept_shared",
+    }
+}
+
+priv fn collect_ancestor_rel_dirs(rel: str, mut dir_set: Set<str>) {
+    let parts = rel.split("/")
+    if parts.len() <= 1u64 {
+        return
+    }
+    let cur = ""
+    for i in 0..(parts.len() - 1u64) {
+        let p = parts[i]
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if cur.is_empty() {
+            cur = p.clone()
+        } else {
+            cur = "$cur/$p"
+        }
+        let _ = dir_set.insert(cur.clone())
+    }
+}
+
+priv fn depth_of_rel(p: str) -> u64 {
+    let d: u64 = 0
+    for b in std.bytes.of_str(p).view_of() {
+        if b == 47u8 {
+            d += 1u64
+        }
+    }
+    d
+}
+
+priv fn prune_empty_dirs(
+    project_dir: str,
+    dir_set: Set<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let dirs: Vec<str> = []
+    for d in dir_set.items_view() {
+        dirs.push(d.clone())
+    }
+    // Sort deepest-first (more path separators first; tie-break lexicographically)
+    dirs.sort_by { a, b =>
+        let da = depth_of_rel(a)
+        let db = depth_of_rel(b)
+        if da > db {
+            Ordering.Less
+        } else if da < db {
+            Ordering.Greater
+        } else if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let pruned: Vec<str> = []
+    for rel_dir in dirs {
+        check_no_symlink_under_project(project_dir, rel_dir)?
+        let full = std.path.join(project_dir, rel_dir)
+        let st = match try std.sys.Fs.lstat(full) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            continue
+        }
+        let listing = match try std.sys.Fs.list_lossless(full) {
+            .Ok(l) => l,
+            .Err(_) => continue,
+        }
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+            continue
+        }
+        std.sys.Fs.remove_tree(full) catch { e => fail zpkg.error.io_err("prune empty dir '$full'", e) }
+        pruned.push(rel_dir.clone())
+    }
+    pruned
+}
+
+pub fn run_remove(
+    project_dir: str,
+    id: str,
+    opts: RemoveOptions,
+    cfg: zpkg.config.GlobalConfig,
+) -> RemoveReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    let (lock_path, lock) = load_project_lock_file(project_dir)?
+    let target_idx_opt: Option<u64> = .None
+    for i in 0..lock.applied.len() {
+        if lock.applied[i].id == id {
+            target_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(target_idx) = target_idx_opt else {
+        fail zpkg.error.ZpkgError.InvalidSource {
+            msg: "no applied stack/layer with id '$id' in zpkg.json",
+        }
+    }
+
+    let entry = lock.applied[target_idx].clone()
+
+    // Collect file paths tracked by OTHER remaining entries so we never delete shared files
+    let other_owned = Set.new<str>()
+    for j in 0..lock.applied.len() {
+        if j == target_idx {
+            continue
+        }
+        lock.applied[j].files.for_each { k, _ =>
+            let _ = other_owned.insert(k.clone())
+        }
+    }
+
+    // Reconstruct Base snapshot (needed to reverse json_merge keys and append lines)
+    let needs_base = false
+    entry.files.for_each { _, tf =>
+        if tf.mode == zpkg.manifest.MergeMode.JsonMerge || tf.mode == zpkg.manifest.MergeMode.Append {
+            needs_base = true
+        }
+    }
+    let warnings: Vec<str> = []
+    let base_opt: Option<std.OrderedMap<str, zpkg.source.SnapshotFile>> = if needs_base {
+        let (bo, _, bw) = reconstruct_base(entry, cfg, opts.offline)?
+        for w in bw {
+            warnings.push(w.clone())
+        }
+        bo
+    } else {
+        .None
+    }
+
+    // Deterministic sorted list of tracked file paths
+    let tracked_paths: Vec<str> = []
+    entry.files.for_each { k, _ => tracked_paths.push(k.clone()) }
+    tracked_paths.sort()
+
+    let results: Vec<RemoveFileResult> = []
+    let ops: Vec<(str, WriteOp)> = []
+    let conflict_paths: Vec<str> = []
+    let candidate_prune_dirs = Set.new<str>()
+
+    for rel in tracked_paths {
+        let .Some(tf) = entry.files.get_cloned(rel) else { continue }
+        check_no_symlink_under_project(project_dir, rel)?
+        let disk_path = std.path.join(project_dir, rel)
+        let local_opt: Option<Vec<u8>> = match try std.sys.Fs.lstat(disk_path) {
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    .None
+                } else {
+                    fail zpkg.error.io_err("lstat '$disk_path'", e)
+                }
+            }
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: disk_path }
+                }
+                let b = std.sys.Fs.read(disk_path) catch { e => fail zpkg.error.io_err("read '$disk_path'", e) }
+                .Some(b)
+            }
+        }
+
+        let .Some(local_bytes) = local_opt else {
+            results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.AlreadyAbsent, mode: tf.mode })
+            continue
+        }
+
+        if tf.mode == zpkg.manifest.MergeMode.JsonMerge {
+            let base_file_opt: Option<zpkg.source.SnapshotFile> = if base_opt is .Some(bmap) {
+                bmap.get_cloned(rel)
+            } else {
+                .None
+            }
+            let .Some(bf) = base_file_opt else {
+                warnings.push("base snapshot missing for json_merge file '$rel'; left local file intact")
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.KeptModified, mode: tf.mode })
+                continue
+            }
+            let bs = std.text.from_utf8(bf.bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "base JSON file is not valid UTF-8" }
+            }
+            let ls = std.text.from_utf8(local_bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local JSON file is not valid UTF-8" }
+            }
+            let bv = std.json.Value.parse(bs) catch {
+                e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid base JSON: $e" }
+            }
+            let lv = std.json.Value.parse(ls) catch {
+                e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid local JSON: $e" }
+            }
+            let empty_obj = std.json.object().finish()
+            let (merged_v, jconflicts) = merge_json_3way(bv, lv, empty_obj)
+            if !jconflicts.is_empty() && !opts.force {
+                let ckeys = std.text.join(jconflicts, ", ")
+                conflict_paths.push("$rel ($ckeys)")
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.KeptModified, mode: tf.mode })
+                continue
+            }
+            let final_v = if jconflicts.is_empty() {
+                merged_v
+            } else {
+                merge_json_3way_take_upstream(bv, lv, empty_obj)
+            }
+            let is_empty_root = match final_v {
+                .Object { keys: fk, .. } => fk.len() == 0,
+                _ => false,
+            }
+            if is_empty_root && !other_owned.contains(rel) {
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.Deleted, mode: tf.mode })
+                ops.push((rel.clone(), WriteOp.Delete))
+                collect_ancestor_rel_dirs(rel, mut candidate_prune_dirs)
+            } else {
+                let compact = final_v.encode()
+                let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+                let out_b = std.bytes.of_str("$pretty\n")
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.Updated, mode: tf.mode })
+                ops.push((rel.clone(), WriteOp.Write { bytes: move out_b, executable: bf.executable }))
+            }
+            continue
+        }
+
+        if tf.mode == zpkg.manifest.MergeMode.Append {
+            let base_file_opt: Option<zpkg.source.SnapshotFile> = if base_opt is .Some(bmap) {
+                bmap.get_cloned(rel)
+            } else {
+                .None
+            }
+            let .Some(bf) = base_file_opt else {
+                warnings.push("base snapshot missing for append file '$rel'; left local file intact")
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.KeptModified, mode: tf.mode })
+                continue
+            }
+            let bs = std.text.from_utf8(bf.bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "base append file is not valid UTF-8" }
+            }
+            let ls = std.text.from_utf8(local_bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local append file is not valid UTF-8" }
+            }
+            let merged_s = merge_append_3way(bs, ls, "")
+            if merged_s.trim().is_empty() && !other_owned.contains(rel) {
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.Deleted, mode: tf.mode })
+                ops.push((rel.clone(), WriteOp.Delete))
+                collect_ancestor_rel_dirs(rel, mut candidate_prune_dirs)
+            } else {
+                let out_b = std.bytes.of_str(merged_s)
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.Updated, mode: tf.mode })
+                ops.push((rel.clone(), WriteOp.Write { bytes: move out_b, executable: bf.executable }))
+            }
+            continue
+        }
+
+        // Replace / SkipIfExists: never delete files still owned by another entry in zpkg.json
+        if other_owned.contains(rel) {
+            results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.KeptShared, mode: tf.mode })
+            continue
+        }
+        let local_hash = zpkg.digest.blake3_hex(local_bytes.view_of())
+        if local_hash == tf.hash || opts.force {
+            results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.Deleted, mode: tf.mode })
+            ops.push((rel.clone(), WriteOp.Delete))
+            collect_ancestor_rel_dirs(rel, mut candidate_prune_dirs)
+        } else {
+            conflict_paths.push(rel.clone())
+            results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.KeptModified, mode: tf.mode })
+        }
+    }
+
+    // Atomic fail-before-write: refuse removal if any owned file or key was locally modified without --force
+    if !conflict_paths.is_empty() && !opts.force {
+        fail zpkg.error.ZpkgError.ConflictRefused { paths: conflict_paths }
+    }
+
+    let pruned_dirs: Vec<str> = []
+    if !opts.dry_run {
+        for op_pair in ops {
+            let rel = op_pair.0
+            let dest = std.path.join(project_dir, rel)
+            match op_pair.1 {
+                .None => {}
+                .Write { bytes, executable } => {
+                    zpkg.scaffold.write_file_bytes(dest, bytes.view_of(), executable)?
+                }
+                .Delete => {
+                    std.sys.Fs.remove(dest) catch {
+                        e => {
+                            if e.kind != std.sys.IoKind.NotFound {
+                                fail zpkg.error.io_err("remove '$dest'", e)
+                            }
+                        }
+                    }
+                }
+                .WriteRej { .. } => {}
+            }
+        }
+
+        pruned_dirs = prune_empty_dirs(project_dir, candidate_prune_dirs)?
+
+        // Update zpkg.json without the removed entry
+        let remaining: Vec<zpkg.manifest.AppliedEntry> = []
+        for i in 0..lock.applied.len() {
+            if i != target_idx {
+                remaining.push(lock.applied[i].clone())
+            }
+        }
+        let next_lock = zpkg.manifest.ProjectLock {
+            schema_version: lock.schema_version,
+            project_name: lock.project_name.clone(),
+            applied: remaining,
+        }
+        let (eff_docs_dir, eff_auto_index) = zpkg.zdocs.resolve_lock_docs_settings(next_lock)
+        let encoded = zpkg.manifest.encode_project_lock(next_lock)
+        zpkg.scaffold.write_file_bytes(lock_path, std.bytes.of_str(encoded).view_of(), false)?
+        zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?
+    }
+
+    RemoveReport {
+        id: entry.id,
+        kind: entry.kind,
+        dry_run: opts.dry_run,
+        files: results,
+        pruned_dirs,
+        warnings,
     }
 }

@@ -605,3 +605,191 @@ merge = "json_merge"
         assert lock2.applied[0].stack_version == "0.1.0"
     }
 }
+
+test "merge_json_3way recurses into nested objects on key removal without clobbering sibling keys" {
+    let base = std.json.Value.parse(r#"{"dependencies":{"ioredis":"^5.11.1"},"scripts":{"redis":"redis-cli"}}"#)?
+    let local = std.json.Value.parse(r#"{"name":"demo","dependencies":{"hono":"^5.0.7","ioredis":"^5.11.1"},"scripts":{"redis":"redis-cli"}}"#)?
+    let target = std.json.Value.parse("{}")?
+
+    let (merged, conflicts) = merge_json_3way(base, local, target)
+    assert conflicts.is_empty()
+    let enc = merged.encode()
+    assert enc.contains("\"name\":\"demo\"")
+    assert enc.contains("\"hono\":\"^5.0.7\"")
+    assert !enc.contains("ioredis")
+    assert !enc.contains("\"scripts\"")
+
+    // Locally modified nested leaf conflicts cleanly without dropping sibling keys
+    let local_mod = std.json.Value.parse(r#"{"dependencies":{"hono":"^5.0.7","ioredis":"^6.0.0"}}"#)?
+    let (merged2, conflicts2) = merge_json_3way(base, local_mod, target)
+    assert conflicts2.contains("dependencies.ioredis")
+    let enc2 = merged2.encode()
+    assert enc2.contains("\"hono\":\"^5.0.7\"")
+    assert enc2.contains("\"ioredis\":\"^6.0.0\"")
+}
+
+test "run_remove cleanly reverses layer files, json_merge keys, append lines, zpkg.json, empty dirs, and zdocs index" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_remove_clean_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        let base_stack = tmp.join("base_stack")?
+        wfile(std.path.join(base_stack, "stack.toml"), """
+name = "base"
+version = "0.1.0"
+[docs]
+dir = "zdocs"
+auto_index = true
+[[docs.topics]]
+path = "architecture.md"
+title = "Base Architecture"
+summary = "Core app layout"
+""")?
+        wfile(std.path.join(base_stack, "template/package.json"), "{\"name\":\"demo\",\"dependencies\":{\"hono\":\"^5.0.7\"}}\n")?
+        wfile(std.path.join(base_stack, "template/.env.example"), "PORT=3000\n")?
+        wfile(std.path.join(base_stack, "template/src/app.ts"), "export const app = 1;\n")?
+        wfile(std.path.join(base_stack, "template/zdocs/architecture.md"), "# Base Architecture\n")?
+
+        let redis_layer = tmp.join("redis_layer")?
+        wfile(std.path.join(redis_layer, "stack.toml"), """
+name = "redis"
+version = "0.1.0"
+kind = "layer"
+[[files]]
+glob = "package.json"
+merge = "json_merge"
+[[files]]
+glob = ".env.example"
+merge = "append"
+[docs]
+dir = "zdocs"
+auto_index = true
+[[docs.topics]]
+path = "packages/redis.md"
+title = "Redis Cache"
+summary = "ioredis client"
+[context]
+paths = { redis = "src/lib/redis.ts" }
+packages = { ioredis = "Redis client" }
+""")?
+        wfile(std.path.join(redis_layer, "template/package.json"), "{\"dependencies\":{\"ioredis\":\"^5.11.1\"},\"scripts\":{\"redis\":\"redis-cli\"}}\n")?
+        wfile(std.path.join(redis_layer, "template/.env.example"), "REDIS_URL=redis://localhost:6379\n")?
+        wfile(std.path.join(redis_layer, "template/src/lib/redis.ts"), "export const redis = true;\n")?
+        wfile(std.path.join(redis_layer, "template/zdocs/packages/redis.md"), "# Redis Cache\n")?
+
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some(base_stack), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = zpkg.scaffold.run_apply(redis_layer, proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // Add local team note below <!-- zpkg:local -->
+        let idx_path = std.path.join(proj, "zdocs/INDEX.md")
+        let idx_orig = std.sys.Fs.read_text(idx_path)?
+        wfile(idx_path, "${idx_orig}\nCustom local team note must survive.\n")?
+
+        // 1. Dry run previews without mutating anything
+        let dry = run_remove(proj.clone(), "redis", RemoveOptions { dry_run: true }, cfg)?
+        assert dry.dry_run
+        assert dry.id == "redis"
+        assert std.sys.Fs.exists(std.path.join(proj, "src/lib/redis.ts"))?
+        let (_, lock_dry) = load_project_lock_file(proj.clone())?
+        assert lock_dry.applied.len() == 2
+
+        // 2. Real remove reverses all overlays, prunes empty dirs, updates zpkg.json & zdocs/INDEX.md
+        let rep = run_remove(proj.clone(), "redis", RemoveOptions {}, cfg)?
+        assert !rep.dry_run
+        assert rep.id == "redis"
+        assert !std.sys.Fs.exists(std.path.join(proj, "src/lib/redis.ts"))?
+        assert !std.sys.Fs.exists(std.path.join(proj, "src/lib"))?
+        assert std.sys.Fs.exists(std.path.join(proj, "src/app.ts"))?
+        assert !std.sys.Fs.exists(std.path.join(proj, "zdocs/packages/redis.md"))?
+        assert !std.sys.Fs.exists(std.path.join(proj, "zdocs/packages"))?
+        assert rep.pruned_dirs.contains("src/lib")
+        assert rep.pruned_dirs.contains("zdocs/packages")
+
+        let pkg = std.sys.Fs.read_text(std.path.join(proj, "package.json"))?
+        assert pkg.contains("\"hono\"")
+        assert !pkg.contains("ioredis")
+        assert !pkg.contains("redis-cli")
+
+        let env_ex = std.sys.Fs.read_text(std.path.join(proj, ".env.example"))?
+        assert env_ex.contains("PORT=3000")
+        assert !env_ex.contains("REDIS_URL")
+
+        let (_, lock_after) = load_project_lock_file(proj.clone())?
+        assert lock_after.applied.len() == 1
+        assert lock_after.applied[0].id == "base"
+
+        let idx_after = std.sys.Fs.read_text(idx_path)?
+        assert !idx_after.contains("Redis Cache")
+        assert idx_after.contains("Base Architecture")
+        assert idx_after.contains("Custom local team note must survive.")
+    }
+}
+
+test "run_remove refuses modified files without --force atomically and respects shared ownership" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_remove_safety_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        let base_stack = tmp.join("base_stack")?
+        wfile(std.path.join(base_stack, "stack.toml"), "name = \"base\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(base_stack, "template/shared.txt"), "shared-content\n")?
+        wfile(std.path.join(base_stack, "template/package.json"), "{\"name\":\"demo\",\"dependencies\":{\"hono\":\"^5.0.7\"}}\n")?
+
+        let brick = tmp.join("brick")?
+        wfile(std.path.join(brick, "stack.toml"), """
+name = "brick"
+version = "0.1.0"
+kind = "layer"
+[[files]]
+glob = "package.json"
+merge = "json_merge"
+[[files]]
+glob = "shared.txt"
+merge = "skip_if_exists"
+""")?
+        wfile(std.path.join(brick, "template/package.json"), "{\"dependencies\":{\"ioredis\":\"^5.11.1\"}}\n")?
+        wfile(std.path.join(brick, "template/shared.txt"), "shared-content\n")?
+        wfile(std.path.join(brick, "template/only_brick.txt"), "original\n")?
+        wfile(std.path.join(brick, "template/clean_brick.txt"), "clean\n")?
+
+        let proj = tmp.join("proj")?
+        let _ = zpkg.scaffold.run_new(.Some(base_stack), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = zpkg.scaffold.run_apply(brick, proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // User modifies only_brick.txt and upgrades ioredis in package.json
+        wfile(std.path.join(proj, "only_brick.txt"), "user-edited\n")?
+        wfile(std.path.join(proj, "package.json"), "{\"name\":\"demo\",\"dependencies\":{\"hono\":\"^5.0.7\",\"ioredis\":\"^6.0.0\"}}\n")?
+
+        // Without --force: must fail with ConflictRefused and delete NOTHING (even clean_brick.txt stays!)
+        match try run_remove(proj.clone(), "brick", RemoveOptions {}, cfg) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.code() == "conflict_refused"
+                assert e.message().contains("only_brick.txt")
+                assert e.message().contains("package.json")
+            }
+        }
+        assert std.sys.Fs.exists(std.path.join(proj, "clean_brick.txt"))?
+        assert std.sys.Fs.exists(std.path.join(proj, "only_brick.txt"))?
+        let (_, lock_still) = load_project_lock_file(proj.clone())?
+        assert lock_still.applied.len() == 2
+
+        // With --force: removes brick files and upgraded brick key, but keeps shared.txt & hono
+        let rep = run_remove(proj.clone(), "brick", RemoveOptions { force: true }, cfg)?
+        assert rep.id == "brick"
+        assert !std.sys.Fs.exists(std.path.join(proj, "only_brick.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(proj, "clean_brick.txt"))?
+        assert std.sys.Fs.exists(std.path.join(proj, "shared.txt"))?
+        let pkg = std.sys.Fs.read_text(std.path.join(proj, "package.json"))?
+        assert pkg.contains("\"hono\"")
+        assert !pkg.contains("ioredis")
+        let (_, lock_done) = load_project_lock_file(proj)?
+        assert lock_done.applied.len() == 1
+
+        // Removing unknown id fails cleanly
+        assert (try run_remove(tmp.join("proj")?, "does-not-exist", RemoveOptions {}, cfg)).is_err()
+    }
+}

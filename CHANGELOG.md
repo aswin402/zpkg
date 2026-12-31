@@ -4,6 +4,31 @@ All notable changes to **zpkg** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.4.0] - 2026-12-31
+
+Adds safe, reversible stack/layer un-installation (`zpkg remove <id>` and `zpkg_remove` MCP tool), improves nested JSON 3-way key removal so sibling keys are preserved without false conflicts, and upgrades CI/Release GitHub Actions off Node 20.
+
+### Added
+
+- **Reversible `zpkg remove <ID>` (`src/drift.blood`, `src/cli_args.blood`)**
+  - Safely un-applies any applied stack or layer recorded in `zpkg.json` (`--dir`, `--force`, `--dry-run`, `--json`, `--offline`).
+  - Reverses `replace` / `skip_if_exists` files only when their BLAKE3 hash matches the recorded template hash (or `--force` is passed), refusing locally modified files atomically *before* touching any file on disk (`conflict_refused`) and never deleting files still tracked by another applied entry (`kept_shared`).
+  - Reverses `json_merge` overlays by stripping only brick-owned keys (preserving user/sibling keys and failing cleanly on modified brick values unless `--force` is passed) and reverses `append` overlays by removing exact base-owned lines while keeping user lines.
+  - Prunes newly emptied parent directories strictly inside the project root (deepest-first, verified regular dirs via `lstat` + empty via `list_lossless`), updates `zpkg.json` atomically, and resyncs `zdocs/INDEX.md` while preserving `<!-- zpkg:local -->` team notes.
+- **13th Native MCP Tool (`zpkg_remove`, `src/mcp_server.blood`)**
+  - Exposes `zpkg_remove` over stdio MCP, honoring `--read-only` (blocking writes while permitting `dry_run: true`) and `--root` symlink-aware workspace jailing.
+
+### Changed & Fixed
+
+- **Nested 3-Way JSON Key Removal (`merge_json_3way_at`)**
+  - When upstream removes a JSON object key (`base` and `local` are objects, `target` omits the key), 3-way merge now recurses into the nested object instead of flagging the whole parent object as a conflict — cleanly removing brick-owned nested entries (e.g. `dependencies.ioredis`) while preserving sibling keys (e.g. `dependencies.hono`) and pruning now-empty parent objects.
+- **GitHub Actions CI & Release Workflows**
+  - Upgraded `actions/checkout` (`v7`), `actions/cache` (`v6`), `actions/upload-artifact` (`v7`), and `actions/download-artifact` (`v8`) to eliminate Node 20 deprecation warnings.
+
+### Verification
+
+- 131 offline unit, integration, security regression, MCP stdio, TUI `TestApp`, and end-to-end CLI tests passing (`blood test`), clean `blood check`, zero `blood lint` warnings/errors, and verified portable native release binary build (`BLOOD_CPU=generic blood build zpkg.main --release -o ./zpkg`).
+
 ## [v0.3.1] - 2026-12-31
 
 Adds a single-command SHA-256-verified binary installer (`install.sh`), GitHub Actions CI and cross-platform native binary release automation (`linux-x86_64`, `linux-arm64`, `macos-arm64`), and completes a full-codebase algorithmic, parser, security, and zero-hardcoding audit.
