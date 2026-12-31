@@ -34,3 +34,22 @@ test "resolve_home prefers flag over env and defaults to HOME/.zpkg" {
         assert from_flag == "/custom/home"
     }
 }
+
+test "config rejects wrong TOML types and duplicate tap names" {
+    provide { std.sys.MemFs } {
+        let h1 = "/tmp/zpkg-cfg-badtype"
+        std.sys.Fs.make_dir_all(h1)?
+        std.sys.Fs.write_atomic("$h1/config.toml", std.bytes.of_str("default_trust = \"yes\"\n").view_of())?
+        assert (try load_readonly(h1)).is_err()
+
+        let h2 = "/tmp/zpkg-cfg-badtrusted"
+        std.sys.Fs.make_dir_all(h2)?
+        std.sys.Fs.write_atomic("$h2/config.toml", std.bytes.of_str("[[taps]]\nname = \"a\"\nsource = \"./a\"\ntrusted = \"yes\"\n").view_of())?
+        assert (try load_readonly(h2)).is_err()
+
+        let h3 = "/tmp/zpkg-cfg-duptap"
+        std.sys.Fs.make_dir_all(h3)?
+        std.sys.Fs.write_atomic("$h3/config.toml", std.bytes.of_str("[[taps]]\nname = \"a\"\nsource = \"./a\"\n[[taps]]\nname = \"a\"\nsource = \"./b\"\n").view_of())?
+        assert (try load_readonly(h3)).is_err()
+    }
+}

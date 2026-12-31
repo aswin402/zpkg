@@ -127,3 +127,15 @@ test "tui picker ignores Alt/Release, handles UTF-8 backspace, scrolls >10 items
     assert st.visible_rows == 1
     assert st.scroll_offset == 9
 }
+
+test "tui picker rejects C1 control scalars in query input" {
+    let items: Vec<zpkg.tap.TapStackHit> = [
+        mk_hit("tap", "demo", zpkg.manifest.StackKind.Project, "Demo", []),
+    ]
+    let st = PickerState.new(items)
+    // 0x80 (PAD), 0x9B (8-bit CSI), 0x9F (APC) must NOT be accepted as printable query text
+    assert st.handle_event(key_press(0x80u32, 0u8)) == tui.Action.None
+    assert st.handle_event(key_press(0x9bu32, 0u8)) == tui.Action.None
+    assert st.handle_event(key_press(0x9fu32, 0u8)) == tui.Action.None
+    assert st.query == ""
+}

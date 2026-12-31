@@ -442,3 +442,40 @@ test "mcp --root accepts symlinked root, blocks sibling-prefix and dangling-syml
         assert !std.sys.Fs.exists(std.path.join(real_ws, "a.txt"))?
     }
 }
+
+test "mcp zpkg_doctor description has no hardcoded blood toolchain and zpkg_show_stack exposes install candidates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_audit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let stack = tmp.join("cand_stack")?
+        wmcp(std.path.join(stack, "stack.toml"), """
+name = "cand-stack"
+version = "0.1.0"
+[[install]]
+name = "deps"
+when_file = "package.json"
+candidates = [
+    { bin = "bun", cmd = "bun install" },
+    { bin = "npm", cmd = "npm install" },
+]
+""")?
+        wmcp(std.path.join(stack, "template/package.json"), "{}\n")?
+
+        let reqs = init_reqs()
+        reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_show_stack\",\"arguments\":{\"source\":\"$stack\"}}}")
+
+        let (code, resps) = run_mcp_session(ServeOptions { read_only: true, home_opt: .Some(home) }, reqs)?
+        assert code == 0u8
+        assert resps.len() == 3
+        // zpkg_doctor tool metadata must NOT mention hardcoded "blood"
+        assert !resps[1].encode().contains("blood")
+        // zpkg_show_stack must expose install candidates (matching CLI show --json)
+        let show_s = resps[2].encode()
+        assert show_s.contains("candidates")
+        assert show_s.contains("bun install")
+        assert show_s.contains("npm install")
+    }
+}

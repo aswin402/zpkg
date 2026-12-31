@@ -1,5 +1,8 @@
 namespace zpkg.tui_picker
 
+priv const PICKER_CHROME_ROWS: u32 = 8u32
+priv const DEFAULT_INLINE_ROWS: u16 = 16u16
+
 @derive(Copy, std.Eq, std.Show)
 pub enum PickerMsg {
     Noop,
@@ -72,14 +75,12 @@ priv fn pop_last_char(s: str) -> str {
         return ""
     }
     let cut = std.text.char_start_before(s, s.len())
-    let raw = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.with_capacity(cut)
-    out.push_bytes(raw.view_of()[0..cut])
-    std.text.from_utf8_lossy(out.view_of())
+    s[0..cut].clone()
 }
 
 priv fn is_printable_scalar(code: u32) -> bool {
-    if code < 32u32 || code == 127u32 {
+    // Reject C0 controls, DEL, and C1 controls (0x80..=0x9F, including 8-bit CSI 0x9B)
+    if code < 32u32 || (code >= 127u32 && code <= 0x9fu32) {
         return false
     }
     // Exclude UTF-16 surrogates and Unicode Private Use Area (used for special keys)
@@ -159,7 +160,7 @@ pub fn PickerState.handle_event(mut s: PickerState, ev: terminal.Event) -> tui.A
             tui.Action.None
         }
         .Resize { rows, .. } => {
-            s.visible_rows = if rows > 8u32 { (rows - 8u32).to_u64() } else { 1u64 }
+            s.visible_rows = if rows > PICKER_CHROME_ROWS { (rows - PICKER_CHROME_ROWS).to_u64() } else { 1u64 }
             adjust_scroll(mut s)
             tui.Action.Redraw
         }
@@ -261,21 +262,35 @@ pub fn pick_stack_tui(
     if items.is_empty() {
         return .None
     }
+    let (init_cols, init_rows) = match try std.os.term_winsize(1i32) {
+        .Ok(ws) => {
+            let cols = if ws.cols >= 40u16 { ws.cols } else { 80u16 }
+            let rows = if ws.rows >= 10u16 && ws.rows < DEFAULT_INLINE_ROWS { ws.rows } else { DEFAULT_INLINE_ROWS }
+            (cols, rows)
+        }
+        .Err(_) => (80u16, DEFAULT_INLINE_ROWS),
+    }
     let cfg = tui.RunConfig {
         alt_screen: false,
-        inline_rows: 16u16,
+        inline_rows: init_rows,
         mouse: false,
         title: "zpkg",
     }
     let caps = terminal.caps_from_env()
-    let rt = tui.Runtime.new<PickerMsg>(100u16, 16u16, ui.tokens.Theme.Dark, caps, cfg)
+    let rt = tui.Runtime.new<PickerMsg>(init_cols, init_rows, ui.tokens.Theme.Dark, caps, cfg)
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
     let ch = std.sync.Channel.new<PickerMsg>(4)
     defer std.sync.Channel.release(move ch)
 
     let state = PickerState.new(items)
-    let _ = tui.run(
+    let init_rows_u32 = init_rows.to_u32()
+    state.visible_rows = if init_rows_u32 > PICKER_CHROME_ROWS {
+        (init_rows_u32 - PICKER_CHROME_ROWS).to_u64()
+    } else {
+        1u64
+    }
+    let rc = tui.run(
         mut rt,
         mut state,
         cfg,
@@ -285,5 +300,8 @@ pub fn pick_stack_tui(
         { mut _st, move _msg => tui.Action.None },
         { mut st, ev, _raw => st.handle_event(ev) },
     )
+    if rc != 0i32 {
+        return .None
+    }
     state.selected_source()
 }

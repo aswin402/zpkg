@@ -432,6 +432,12 @@ priv fn get_opt_bool_strict(v: toml.Value, key: str, path: str) -> Option<bool> 
 }
 
 priv fn validate_nonempty_relpath(raw: str, label: str) -> str fails { zpkg.error.ZpkgError } {
+    // Reject any literal `..` segment (even non-escaping `a/../b`) to require canonical clean paths
+    for seg in raw.trim().replace("\\", "/").split("/") {
+        if seg == ".." {
+            fail zpkg.error.ZpkgError.PathTraversal { path: "$label: '$raw'" }
+        }
+    }
     let clean = zpkg.source_parse.validate_contained_relpath(raw, false, label)?
     if clean.is_empty() {
         fail zpkg.error.ZpkgError.PathTraversal { path: raw.clone() }
@@ -487,47 +493,57 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
 
     // [[vars]]
     let vars: Vec<VarDef> = []
-    if doc.get_array("vars") is .Some(var_items) {
-        for item in var_items {
-            let vname = (item.get_str("name") ?? "").trim()
-            if vname.is_empty() {
-                fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[vars]] entry missing 'name'" }
-            }
-            let vtype_raw = get_opt_str_strict(item, "type", path_label)? ?? "string"
-            let vtype = parse_var_type(vtype_raw, path_label)?
-            let prompt = item.get_str("prompt") ?? vname.clone()
-            let required = item.get_bool("required") ?? false
-            let options = read_str_list(item, "options", path_label)?
-            if vtype == VarType.Choice && options.is_empty() {
-                fail zpkg.error.ZpkgError.InvalidManifest {
-                    path: path_label.clone(),
-                    msg: "choice variable '$vname' must declare non-empty 'options'",
-                }
-            }
-            let default_val: Option<str> = if item.get("default") is .Some(dv) {
-                let ds = toml_scalar_to_str(dv, path_label, "vars.$vname.default")?
-                .Some(ds)
-            } else {
-                .None
-            }
-            let validate = (item.get_str("validate") ?? "").trim()
-            if !validate.is_empty() {
-                let _ = regex.Matcher.compile(validate, regex.CompileOptions {}) catch {
-                    e => fail zpkg.error.ZpkgError.InvalidManifest {
-                        path: path_label.clone(),
-                        msg: "invalid regex in vars.$vname.validate ('$validate'): $e",
+    let seen_vars = Set.new<str>()
+    if doc.get("vars") is .Some(vnode) {
+        match vnode {
+            .Array { items: var_items } => {
+                for item in var_items {
+                    let vname = (get_opt_str_strict(item, "name", path_label)? ?? "").trim()
+                    if vname.is_empty() {
+                        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[vars]] entry missing 'name'" }
                     }
+                    if seen_vars.contains(vname) {
+                        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "duplicate variable '$vname' in [[vars]]" }
+                    }
+                    let _ = seen_vars.insert(vname.clone())
+                    let vtype_raw = get_opt_str_strict(item, "type", path_label)? ?? "string"
+                    let vtype = parse_var_type(vtype_raw, path_label)?
+                    let prompt = get_opt_str_strict(item, "prompt", path_label)? ?? vname.clone()
+                    let required = get_opt_bool_strict(item, "required", path_label)? ?? false
+                    let options = read_str_list(item, "options", path_label)?
+                    if vtype == VarType.Choice && options.is_empty() {
+                        fail zpkg.error.ZpkgError.InvalidManifest {
+                            path: path_label.clone(),
+                            msg: "choice variable '$vname' must declare non-empty 'options'",
+                        }
+                    }
+                    let default_val: Option<str> = if item.get("default") is .Some(dv) {
+                        let ds = toml_scalar_to_str(dv, path_label, "vars.$vname.default")?
+                        .Some(ds)
+                    } else {
+                        .None
+                    }
+                    let validate = (get_opt_str_strict(item, "validate", path_label)? ?? "").trim()
+                    if !validate.is_empty() {
+                        let _ = regex.Matcher.compile(validate, regex.CompileOptions {}) catch {
+                            e => fail zpkg.error.ZpkgError.InvalidManifest {
+                                path: path_label.clone(),
+                                msg: "invalid regex in vars.$vname.validate ('$validate'): $e",
+                            }
+                        }
+                    }
+                    vars.push(VarDef {
+                        name: vname,
+                        var_type: vtype,
+                        prompt,
+                        default_val,
+                        required,
+                        options,
+                        validate,
+                    })
                 }
             }
-            vars.push(VarDef {
-                name: vname,
-                var_type: vtype,
-                prompt,
-                default_val,
-                required,
-                options,
-                validate,
-            })
+            _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "'vars' must be an array of tables" },
         }
     }
 
@@ -814,10 +830,10 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                     let base_snapshot = json_get_str(item, "base_snapshot")
                     if !base_snapshot.is_empty() {
                         let snap_hex = base_snapshot.strip_prefix("blake3:") catch { NotFound { .. } => base_snapshot.clone() }
-                        if !is_hex_chars(snap_hex) {
+                        if snap_hex.len() != 64u64 || !is_hex_chars(snap_hex) {
                             fail zpkg.error.ZpkgError.InvalidManifest {
                                 path: path_label.clone(),
-                                msg: "invalid base_snapshot digest '$base_snapshot' in applied[$i]",
+                                msg: "invalid base_snapshot digest '$base_snapshot' in applied[$i] (expected 64-char BLAKE3 hex)",
                             }
                         }
                     }

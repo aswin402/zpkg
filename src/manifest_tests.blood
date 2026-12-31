@@ -180,7 +180,7 @@ test "zpkg.json round-trips ProjectLock deterministically" {
                 rev: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
                 subdir: "stacks/blood-cli",
                 stack_version: "0.1.0",
-                base_snapshot: "blake3:1111",
+                base_snapshot: "blake3:1111111111111111111111111111111111111111111111111111111111111111",
                 answers: move answers,
                 layers: [
                     AppliedLayer {
@@ -387,4 +387,31 @@ test "rejects dot and collapsing parent relpaths in docs.dir, docs.topics, and z
 
     let dot_docs_dir = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "", "answers": {}, "layers": [], "files": {}, "docs_dir": "."}]}"#
     assert (try parse_project_lock(dot_docs_dir, "zpkg.json")).is_err()
+}
+
+test "manifest rejects duplicate vars, short base_snapshot hex, and non-canonical parent segments in zpkg.json files" {
+    let dup_var = """
+name = "dup"
+version = "0.1.0"
+[[vars]]
+name = "foo"
+[[vars]]
+name = "foo"
+"""
+    assert (try parse_stack_toml(dup_var, "stack.toml")).is_err()
+
+    let bad_req = """
+name = "bad"
+version = "0.1.0"
+[[vars]]
+name = "foo"
+required = "yes"
+"""
+    assert (try parse_stack_toml(bad_req, "stack.toml")).is_err()
+
+    let short_snap = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "blake3:1234", "answers": {}, "layers": [], "files": {}}]}"#
+    assert (try parse_project_lock(short_snap, "zpkg.json")).is_err()
+
+    let dotdot_mid = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "", "answers": {}, "layers": [], "files": {"a/../b.txt": {"hash": "blake3:aa", "mode": "replace"}}}]}"#
+    assert (try parse_project_lock(dotdot_mid, "zpkg.json")).is_err()
 }

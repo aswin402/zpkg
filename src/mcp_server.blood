@@ -131,7 +131,7 @@ pub fn build_catalog() -> mcp.Catalog fails { zpkg.error.ZpkgError } {
         make_tool(ToolSpec {
             name: "zpkg_doctor",
             title: "Inspect zpkg Environment & Project Health",
-            description: "Run diagnostic checks on git, sh, blood, zpkg home/config, registered taps, local cache, project zpkg.json, and zdocs/.",
+            description: "Run diagnostic checks on git, sh, zpkg home/config, registered taps, local cache, project zpkg.json, and zdocs/.",
             schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Optional project directory to check (default: .)"}}}"#,
             read_only: true,
             destructive: false,
@@ -517,6 +517,14 @@ priv fn dispatch_tool_inner(
                         w.field_str("command", pi.step.command)
                         w.field_str("when_file", pi.step.when_file)
                         w.field_bool("trusted", pi.trusted)
+                        w.field_array("candidates") { mut w =>
+                            for cand in pi.step.candidates {
+                                w.object { mut w =>
+                                    w.field_str("bin", cand.bin)
+                                    w.field_str("cmd", cand.cmd)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -900,6 +908,12 @@ priv fn read_resource_text(
     .None
 }
 
+priv fn log_if_unknown_reply(status: mcp.ReplyStatus, label: str) needs { std.sys.Stdio } {
+    if status == mcp.ReplyStatus.Unknown {
+        std.sys.Stdio.eprintln("zpkg serve warning: reply dropped for unknown request ($label)")
+    }
+}
+
 pub fn serve_stdio(
     opts: ServeOptions,
     server_version: str,
@@ -943,42 +957,51 @@ pub fn serve_stdio(
         match ev {
             .CallTool { call } => {
                 let id = call.id
+                let tname = call.name.clone()
                 let result = handle_tool_call(call, opts)
-                let _ = session.reply_tool(id, move result)
+                log_if_unknown_reply(session.reply_tool(id, move result), "tool:$tname")
             }
             .ReadResource { request } => {
                 let id = request.id
                 let uri = request.uri.clone()
                 match try read_resource_text(uri, opts) {
                     .Ok(.Some((mime, txt))) => {
-                        let _ = session.reply_resource_contents(
-                            id,
-                            [mcp.Resource.Contents.Text { uri, mime_type: .Some(mime), text: move txt }],
+                        log_if_unknown_reply(
+                            session.reply_resource_contents(
+                                id,
+                                [mcp.Resource.Contents.Text { uri: uri.clone(), mime_type: .Some(mime), text: move txt }],
+                            ),
+                            "resource:$uri",
                         )
                     }
                     .Ok(.None) => {
-                        let _ = session.reply_error(id, mcp.resource_not_found(uri))
+                        log_if_unknown_reply(session.reply_error(id, mcp.resource_not_found(uri.clone())), "resource:$uri")
                     }
                     .Err(e) => {
-                        let _ = session.reply_error(id, jsonrpc.RpcError { code: -32603i32, message: e.message() })
+                        log_if_unknown_reply(session.reply_error(id, jsonrpc.RpcError { code: -32603i32, message: e.message() }), "resource:$uri")
                     }
                 }
             }
             .ListResources { request } => {
-                let _ = session.reply_resources(request.id, mcp.Page<mcp.Resource> { items: [] })
+                log_if_unknown_reply(session.reply_resources(request.id, mcp.Page<mcp.Resource> { items: [] }), "list_resources")
             }
             .ListPrompts { request } => {
-                let _ = session.reply_prompts(request.id, mcp.Page<mcp.Prompt> { items: [] })
+                log_if_unknown_reply(session.reply_prompts(request.id, mcp.Page<mcp.Prompt> { items: [] }), "list_prompts")
             }
             .GetPrompt { request } => {
-                let _ = session.reply_error(request.id, jsonrpc.RpcError { code: -32602i32, message: "prompts are not supported" })
+                log_if_unknown_reply(
+                    session.reply_error(request.id, jsonrpc.RpcError { code: -32602i32, message: "prompts are not supported" }),
+                    "get_prompt",
+                )
             }
             .Initialized { .. } | .Cancelled { .. } | .LogLevelChanged { .. } => {}
         }
     }
-    let _ = match try runner.flush(mut session) {
-        .Ok(_) => true,
-        .Err(_) => false,
+    match try runner.flush(mut session) {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("zpkg serve flush error: $e")
+            1u8
+        }
     }
-    0u8
 }

@@ -115,22 +115,65 @@ priv fn parse_config_file(home_dir: str, path: str) -> GlobalConfig needs { std.
     let doc = toml.parse(text) catch {
         e => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "$e" }
     }
-    let default_trust = doc.get_bool("default_trust") ?? false
+    let default_trust = match doc.get("default_trust") {
+        .None => false,
+        .Some(.Bool { v }) => v,
+        .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest {
+            path: path.clone(),
+            msg: "'default_trust' must be a boolean",
+        },
+    }
     let taps: Vec<TapConfig> = []
-    if doc.get_array("taps") is .Some(items) {
-        for item in items {
-            let raw_name = item.get_str("name") ?? ""
-            let source = item.get_str("source") ?? ""
-            if raw_name.trim().is_empty() || source.trim().is_empty() {
-                fail zpkg.error.ZpkgError.InvalidManifest {
-                    path: path.clone(),
-                    msg: "each [[taps]] entry requires non-empty 'name' and 'source'",
+    let seen_taps = Set.new<str>()
+    match doc.get("taps") {
+        .None => {}
+        .Some(.Array { items }) => {
+            for item in items {
+                let raw_name = match item.get("name") {
+                    .Some(.Str { v }) => v.clone(),
+                    .None => "",
+                    .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: path.clone(),
+                        msg: "[[taps]].name must be a string",
+                    },
                 }
+                let source = match item.get("source") {
+                    .Some(.Str { v }) => v.clone(),
+                    .None => "",
+                    .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: path.clone(),
+                        msg: "[[taps]].source must be a string",
+                    },
+                }
+                if raw_name.trim().is_empty() || source.trim().is_empty() {
+                    fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: path.clone(),
+                        msg: "each [[taps]] entry requires non-empty 'name' and 'source'",
+                    }
+                }
+                let name = validate_tap_name(raw_name)?
+                if seen_taps.contains(name) {
+                    fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: path.clone(),
+                        msg: "duplicate tap name '$name' in config.toml",
+                    }
+                }
+                let _ = seen_taps.insert(name.clone())
+                let trusted = match item.get("trusted") {
+                    .None => false,
+                    .Some(.Bool { v }) => v,
+                    .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest {
+                        path: path.clone(),
+                        msg: "[[taps]].trusted for '$name' must be a boolean",
+                    },
+                }
+                taps.push(TapConfig { name, source, trusted })
             }
-            let name = validate_tap_name(raw_name)?
-            let trusted = item.get_bool("trusted") ?? false
-            taps.push(TapConfig { name, source, trusted })
         }
+        .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest {
+            path: path.clone(),
+            msg: "'taps' must be an array of tables",
+        },
     }
     GlobalConfig { home_dir: home_dir.clone(), default_trust, taps }
 }

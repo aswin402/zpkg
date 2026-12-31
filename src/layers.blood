@@ -650,6 +650,14 @@ priv fn resolve_layer_node(
     // Resolve and apply declared child layers first (post-order DFS)
     let home_env = std.sys.Env.var("HOME")
     let p_spec = parent_source_spec(resolved)
+    let resolved_tree_root = if resolved.subdir.is_empty() {
+        resolved.stack_dir.clone()
+    } else if resolved.stack_dir.ends_with("/${resolved.subdir}") {
+        let cut = resolved.stack_dir.len() - resolved.subdir.len() - 1u64
+        resolved.stack_dir[0..cut].clone()
+    } else {
+        resolved.stack_dir.clone()
+    }
     for lref in manifest.layers {
         if !lref.when_expr.is_empty() {
             let ok = zpkg.template.eval_condition(lref.when_expr, vars, "${manifest.name}/stack.toml", 1)?
@@ -696,21 +704,13 @@ priv fn resolve_layer_node(
                 .Git { url, subdir, .. } => (url, subdir),
                 _ => (resolved.canonical_source.clone(), resolved.subdir.clone()),
             }
-            let tree_root = if resolved.subdir.is_empty() {
-                resolved.stack_dir.clone()
-            } else if resolved.stack_dir.ends_with("/${resolved.subdir}") {
-                let cut = resolved.stack_dir.len() - resolved.subdir.len() - 1u64
-                resolved.stack_dir[0..cut].clone()
-            } else {
-                resolved.stack_dir.clone()
-            }
             if !c_sub.is_empty() {
-                check_no_symlink_segments(tree_root, c_sub)?
+                check_no_symlink_segments(resolved_tree_root, c_sub)?
             }
             let rel_dir = if c_sub.is_empty() {
-                tree_root.clone()
+                resolved_tree_root.clone()
             } else {
-                std.path.join(tree_root, c_sub)
+                std.path.join(resolved_tree_root, c_sub)
             }
             check_no_symlink_segments(rel_dir, "stack.toml")?
             let has_m = std.sys.Fs.exists(std.path.join(rel_dir, "stack.toml")) catch { std.sys.IoError { .. } => false }

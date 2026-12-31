@@ -383,3 +383,34 @@ test "cli serve --root enforces workspace jail and serves zpkg_context and zpkg_
         }
     }
 }
+
+test "cli does not falsely enable json mode when --json is an option value or after double-dash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_json_arg_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let proj = tmp.join("proj")?
+        write_e2e(std.path.join(proj, "zdocs/guide.md"), "# Guide\n\nUse --json for machines.\n")?
+
+        // `docs search -- --json` searches for literal "--json" in HUMAN mode (NOT JSON output)
+        let (c1, o1, _) = run_captured(["--home", home.clone(), "docs", "search", "--dir", proj.clone(), "--", "--json"])?
+        assert c1 == 0u8
+        assert !o1.trim().starts_with("{")
+        assert o1.contains("guide")
+
+        // `-v msg=--json` in `new --dry-run` stays in HUMAN mode
+        let stack = tmp.join("st")?
+        write_e2e(std.path.join(stack, "stack.toml"), """
+name = "st"
+version = "0.1.0"
+[[vars]]
+name = "msg"
+default = "hi"
+""")?
+        write_e2e(std.path.join(stack, "template/a.txt"), "{{ msg }}\n")?
+        let (c2, o2, _) = run_captured(["--home", home, "new", stack, tmp.join("out")?, "-v", "msg=--json", "--dry-run", "--yes"])?
+        assert c2 == 0u8
+        assert !o2.trim().starts_with("{")
+        assert o2.contains("[dry-run]")
+    }
+}

@@ -1035,16 +1035,47 @@ priv fn dispatch_matched(
     0u8
 }
 
+priv fn is_value_option(arg: str) -> bool {
+    arg == "-v"
+        || arg == "--var"
+        || arg == "--home"
+        || arg == "-d"
+        || arg == "--dir"
+        || arg == "--ref"
+        || arg == "--subdir"
+        || arg == "--manager"
+        || arg == "--id"
+        || arg == "--tap"
+        || arg == "--kind"
+        || arg == "--category"
+        || arg == "-q"
+        || arg == "--query"
+        || arg == "--conflict"
+        || arg == "--root"
+        || arg == "-t"
+        || arg == "--tag"
+}
+
 priv fn args_has_json(args: Vec<str>) -> bool {
-    for a in args {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            return false
+        }
         if a == "--json" {
             return true
         }
+        if is_value_option(a) {
+            i += 2u64
+            continue
+        }
+        i += 1u64
     }
     false
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let raw_json = args_has_json(args)
     let (spec, ids) = build_spec()
     let matched = cli.matches(move spec, args) catch {
@@ -1105,13 +1136,18 @@ pub fn run_cli_interactive(
     let home_opt = m_opt(matched, cli.ROOT_CMD, "home")
     let sub = cli.chosen(matched, cli.ROOT_CMD)
 
-    // Non-TUI path delegates directly to run_cli (single production dispatch path)
+    // Non-TUI path dispatches directly using the already-parsed Matches (no second cli.matches pass)
     if !(sub == ids.list_cmd && m_flag(matched, ids.list_cmd, "interactive")) {
         let needs_new_tui = sub == ids.new_cmd
             && m_opt(matched, ids.new_cmd, "source").is_none()
             && should_use_tui(m_flag(matched, ids.new_cmd, "yes"), json_mode)
         if !needs_new_tui {
-            return run_cli(args)
+            return dispatch_matched(matched, ids, json_mode, offline, home_opt, .None) catch {
+                e => {
+                    emit_error(json_mode, e.code(), e.message())
+                    1u8
+                }
+            }
         }
     }
 
