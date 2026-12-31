@@ -386,3 +386,84 @@ notes = ["Shared note", "Prefer pure modules"]
         assert composed.docs_topics[1].title == "acme Architecture"
     }
 }
+
+test "layers preserves text skipped files for append, allows unset optional typed vars, and rejects symlinked intermediate git child layer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_audit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        // 1. Skipped text file must remain is_binary=false so parent layer can append to it
+        let base_l = tmp.join("base_l")?
+        write_file_str(std.path.join(base_l, "stack.toml"), """
+name = "base_l"
+version = "0.1.0"
+kind = "layer"
+[template]
+skip = ["raw.txt"]
+""")?
+        write_file_str(std.path.join(base_l, "template/raw.txt"), "keep {{ literal }}\n")?
+
+        let top_s = tmp.join("top_s")?
+        write_file_str(std.path.join(top_s, "stack.toml"), """
+name = "top_s"
+version = "0.1.0"
+[[layers]]
+source = "../base_l"
+[[vars]]
+name = "opt_flag"
+type = "bool"
+required = false
+[[vars]]
+name = "opt_choice"
+type = "choice"
+options = ["a", "b"]
+required = false
+[[vars]]
+name = "opt_regex"
+type = "string"
+validate = "^[0-9]+$"
+required = false
+[[files]]
+glob = "raw.txt"
+merge = "append"
+""")?
+        write_file_str(std.path.join(top_s, "template/raw.txt"), "appended\n")?
+
+        let top_res = zpkg.source.resolve_source(zpkg.source_parse.parse_source(top_s, .None, .None, .None)?, cfg, false)?
+        let comp = compose_stack(top_res, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)?
+        let rf = comp.files.get("raw.txt")?
+        assert !rf.is_binary
+        let rtxt = std.text.from_utf8(rf.bytes)?
+        assert rtxt.contains("keep {{ literal }}")
+        assert rtxt.contains("appended")
+
+        // 2. Relative Git child layer traversing intermediate symlink must be rejected
+        let outside = tmp.join("outside_layer")?
+        write_file_str(std.path.join(outside, "sub/stack.toml"), "name = \"pwn\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        write_file_str(std.path.join(outside, "sub/template/pwn.txt"), "secret\n")?
+
+        let repo = tmp.join("git_sym_repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = zpkg.source.git_run(["init", "-b", "main"], repo)?
+        let _ = zpkg.source.git_run(["config", "user.email", "t@t"], repo)?
+        let _ = zpkg.source.git_run(["config", "user.name", "t"], repo)?
+        write_file_str(std.path.join(repo, "a/stack.toml"), """
+name = "parent"
+version = "0.1.0"
+[[layers]]
+source = "../evil/sub"
+""")?
+        write_file_str(std.path.join(repo, "a/template/hi.txt"), "hi\n")?
+        std.sys.Fs.symlink(outside, std.path.join(repo, "evil"))?
+        let _ = zpkg.source.git_run(["add", "-A"], repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "sym"], repo)?
+
+        let gspec = zpkg.source_parse.parse_source("git+file://$repo//a", .None, .None, .None)?
+        let gres = zpkg.source.resolve_source(gspec, cfg, false)?
+        match try compose_stack(gres, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false) {
+            .Err(zpkg.error.ZpkgError.SymlinkRejected { .. }) => assert true,
+            _ => assert false,
+        }
+    }
+}

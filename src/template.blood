@@ -1,13 +1,23 @@
 namespace zpkg.template
 
+priv const MAX_EVAL_DEPTH: u64 = 64u64
+
+priv fn slice_bytes(v: [u8], from: u64, to: u64) -> str {
+    if from >= to || from >= v.len() {
+        return ""
+    }
+    let end = std.num.min(to, v.len())
+    let out = std.bytes.Bytes.with_capacity(end - from)
+    out.push_bytes(v[from..end])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn slice_str(s: str, from: u64, to: u64) -> str {
     if from >= to {
         return ""
     }
     let raw = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.with_capacity(to - from)
-    out.push_bytes(raw.view_of()[from..to])
-    std.text.from_utf8_lossy(out.view_of())
+    slice_bytes(raw.view_of(), from, to)
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
@@ -68,7 +78,7 @@ priv fn split_words(s: str) -> Vec<str> {
     let cur = std.bytes.Bytes.new()
     for i in 0..n {
         let b = v[i]
-        let is_alnum = is_ascii_alpha(b) || is_ascii_digit(b)
+        let is_alnum = is_ascii_alpha(b) || is_ascii_digit(b) || b >= 128u8
         if !is_alnum {
             if !cur.is_empty() {
                 let w = std.text.from_utf8_lossy(cur.view_of())
@@ -126,6 +136,23 @@ pub fn apply_filter(
     file_label: str,
     line: u64,
 ) -> str fails { zpkg.error.ZpkgError } {
+    if filter_name == "replace" {
+        if args.len() != 2 {
+            fail zpkg.error.ZpkgError.TemplateError {
+                file: file_label.clone(),
+                line,
+                msg: "filter 'replace' expects exactly 2 string arguments",
+            }
+        }
+        return value.replace(args[0], args[1])
+    }
+    if !args.is_empty() {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "filter '$filter_name' takes no arguments",
+        }
+    }
     if filter_name == "snake" {
         return std.text.join(split_words(value), "_")
     }
@@ -160,16 +187,6 @@ pub fn apply_filter(
     }
     if filter_name == "trim" {
         return value.trim()
-    }
-    if filter_name == "replace" {
-        if args.len() != 2 {
-            fail zpkg.error.ZpkgError.TemplateError {
-                file: file_label.clone(),
-                line,
-                msg: "filter 'replace' expects exactly 2 string arguments",
-            }
-        }
-        return value.replace(args[0], args[1])
     }
     fail zpkg.error.ZpkgError.TemplateError {
         file: file_label.clone(),
@@ -237,6 +254,8 @@ priv fn lex_condition(expr: str, file_label: str, line: u64) -> Vec<CondTok> fai
                         buf.push_byte(10u8)
                     } else if nxt == 116u8 {
                         buf.push_byte(9u8)
+                    } else if nxt == 114u8 {
+                        buf.push_byte(13u8)
                     } else {
                         buf.push_byte(nxt)
                     }
@@ -318,13 +337,23 @@ priv fn eval_cond_or(
     toks: [CondTok],
     mut pos: u64,
     vars: std.OrderedMap<str, str>,
+    active: bool,
+    depth: u64,
     file_label: str,
     line: u64,
 ) -> bool fails { zpkg.error.ZpkgError } {
-    let left = eval_cond_and(toks, mut pos, vars, file_label, line)?
+    if depth > MAX_EVAL_DEPTH {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "condition nesting depth limit exceeded",
+        }
+    }
+    let left = eval_cond_and(toks, mut pos, vars, active, depth + 1u64, file_label, line)?
     while pos < toks.len() && toks[pos] is .Or {
         pos += 1
-        let right = eval_cond_and(toks, mut pos, vars, file_label, line)?
+        let rhs_active = active && !left
+        let right = eval_cond_and(toks, mut pos, vars, rhs_active, depth + 1u64, file_label, line)?
         left = left || right
     }
     left
@@ -334,13 +363,23 @@ priv fn eval_cond_and(
     toks: [CondTok],
     mut pos: u64,
     vars: std.OrderedMap<str, str>,
+    active: bool,
+    depth: u64,
     file_label: str,
     line: u64,
 ) -> bool fails { zpkg.error.ZpkgError } {
-    let left = eval_cond_not(toks, mut pos, vars, file_label, line)?
+    if depth > MAX_EVAL_DEPTH {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "condition nesting depth limit exceeded",
+        }
+    }
+    let left = eval_cond_not(toks, mut pos, vars, active, depth + 1u64, file_label, line)?
     while pos < toks.len() && toks[pos] is .And {
         pos += 1
-        let right = eval_cond_not(toks, mut pos, vars, file_label, line)?
+        let rhs_active = active && left
+        let right = eval_cond_not(toks, mut pos, vars, rhs_active, depth + 1u64, file_label, line)?
         left = left && right
     }
     left
@@ -350,21 +389,31 @@ priv fn eval_cond_not(
     toks: [CondTok],
     mut pos: u64,
     vars: std.OrderedMap<str, str>,
+    active: bool,
+    depth: u64,
     file_label: str,
     line: u64,
 ) -> bool fails { zpkg.error.ZpkgError } {
+    if depth > MAX_EVAL_DEPTH {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "condition nesting depth limit exceeded",
+        }
+    }
     if pos < toks.len() && toks[pos] is .Not {
         pos += 1
-        let inner = eval_cond_not(toks, mut pos, vars, file_label, line)?
+        let inner = eval_cond_not(toks, mut pos, vars, active, depth + 1u64, file_label, line)?
         return !inner
     }
-    eval_cond_cmp(toks, mut pos, vars, file_label, line)?
+    eval_cond_cmp(toks, mut pos, vars, active, depth + 1u64, file_label, line)?
 }
 
 priv fn eval_atom_str(
     toks: [CondTok],
     mut pos: u64,
     vars: std.OrderedMap<str, str>,
+    active: bool,
     file_label: str,
     line: u64,
 ) -> str fails { zpkg.error.ZpkgError } {
@@ -378,7 +427,11 @@ priv fn eval_atom_str(
     match toks[pos] {
         .Ident { name } => {
             pos += 1
-            lookup_var_strict(vars, name, file_label, line)?
+            if !active {
+                ""
+            } else {
+                lookup_var_strict(vars, name, file_label, line)?
+            }
         }
         .StrLit { val } => {
             pos += 1
@@ -396,9 +449,18 @@ priv fn eval_cond_cmp(
     toks: [CondTok],
     mut pos: u64,
     vars: std.OrderedMap<str, str>,
+    active: bool,
+    depth: u64,
     file_label: str,
     line: u64,
 ) -> bool fails { zpkg.error.ZpkgError } {
+    if depth > MAX_EVAL_DEPTH {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "condition nesting depth limit exceeded",
+        }
+    }
     if pos >= toks.len() {
         fail zpkg.error.ZpkgError.TemplateError {
             file: file_label.clone(),
@@ -408,7 +470,7 @@ priv fn eval_cond_cmp(
     }
     if toks[pos] is .LParen {
         pos += 1
-        let res = eval_cond_or(toks, mut pos, vars, file_label, line)?
+        let res = eval_cond_or(toks, mut pos, vars, active, depth + 1u64, file_label, line)?
         if pos >= toks.len() || !(toks[pos] is .RParen) {
             fail zpkg.error.ZpkgError.TemplateError {
                 file: file_label.clone(),
@@ -419,18 +481,18 @@ priv fn eval_cond_cmp(
         pos += 1
         return res
     }
-    let lhs = eval_atom_str(toks, mut pos, vars, file_label, line)?
+    let lhs = eval_atom_str(toks, mut pos, vars, active, file_label, line)?
     if pos < toks.len() && toks[pos] is .EqEq {
         pos += 1
-        let rhs = eval_atom_str(toks, mut pos, vars, file_label, line)?
-        return lhs == rhs
+        let rhs = eval_atom_str(toks, mut pos, vars, active, file_label, line)?
+        return if active { lhs == rhs } else { false }
     }
     if pos < toks.len() && toks[pos] is .BangEq {
         pos += 1
-        let rhs = eval_atom_str(toks, mut pos, vars, file_label, line)?
-        return lhs != rhs
+        let rhs = eval_atom_str(toks, mut pos, vars, active, file_label, line)?
+        return if active { lhs != rhs } else { false }
     }
-    is_truthy(lhs)
+    if active { is_truthy(lhs) } else { false }
 }
 
 pub fn eval_condition(
@@ -445,7 +507,7 @@ pub fn eval_condition(
     }
     let toks = lex_condition(trimmed, file_label, line)?
     let pos: u64 = 0
-    let result = eval_cond_or(toks.view_of(), mut pos, vars, file_label, line)?
+    let result = eval_cond_or(toks.view_of(), mut pos, vars, true, 0u64, file_label, line)?
     if pos != toks.len() {
         fail zpkg.error.ZpkgError.TemplateError {
             file: file_label.clone(),
@@ -514,12 +576,33 @@ priv fn parse_filter_call(seg: str, file_label: str, line: u64) -> (str, Vec<str
     let raw = std.bytes.of_str(inside)
     let v = raw.view_of()
     let i: u64 = 0
+    let expect_comma = false
     while i < v.len() {
-        while i < v.len() && (is_ascii_ws(v[i]) || v[i] == 44u8) {
+        while i < v.len() && is_ascii_ws(v[i]) {
             i += 1
         }
         if i >= v.len() {
             break
+        }
+        if expect_comma {
+            if v[i] != 44u8 {
+                fail zpkg.error.ZpkgError.TemplateError {
+                    file: file_label.clone(),
+                    line,
+                    msg: "expected ',' between filter arguments in '$seg'",
+                }
+            }
+            i += 1
+            while i < v.len() && is_ascii_ws(v[i]) {
+                i += 1
+            }
+            if i >= v.len() {
+                fail zpkg.error.ZpkgError.TemplateError {
+                    file: file_label.clone(),
+                    line,
+                    msg: "trailing ',' in filter arguments '$seg'",
+                }
+            }
         }
         let q = v[i]
         if q != 34u8 && q != 39u8 {
@@ -535,7 +618,16 @@ priv fn parse_filter_call(seg: str, file_label: str, line: u64) -> (str, Vec<str
         while i < v.len() {
             let c = v[i]
             if c == 92u8 && i + 1 < v.len() {
-                buf.push_byte(v[i + 1])
+                let nxt = v[i + 1]
+                if nxt == 110u8 {
+                    buf.push_byte(10u8)
+                } else if nxt == 116u8 {
+                    buf.push_byte(9u8)
+                } else if nxt == 114u8 {
+                    buf.push_byte(13u8)
+                } else {
+                    buf.push_byte(nxt)
+                }
                 i += 2
                 continue
             }
@@ -556,6 +648,7 @@ priv fn parse_filter_call(seg: str, file_label: str, line: u64) -> (str, Vec<str
         }
         let arg_s = std.text.from_utf8_lossy(buf.view_of())
         args.push(move arg_s)
+        expect_comma = true
     }
     (name, args)
 }
@@ -586,20 +679,50 @@ priv fn eval_interp(
 
 priv enum TplToken {
     Text { content: str },
+    RawText { content: str },
     VarTag { body: str, line: u64, trim_l: bool, trim_r: bool },
     StmtTag { body: str, line: u64, trim_l: bool, trim_r: bool },
 }
 
-priv fn count_newlines(s: str, from: u64, to: u64) -> u64 {
-    let raw = std.bytes.of_str(s)
-    let v = raw.view_of()
+priv fn count_newlines_bytes(v: [u8], from: u64, to: u64) -> u64 {
     let count: u64 = 0
-    for i in from..to {
+    let end = std.num.min(to, v.len())
+    for i in from..end {
         if v[i] == 10u8 {
             count += 1
         }
     }
     count
+}
+
+priv fn find_close_delim_quote_aware(v: [u8], from: u64, d0: u8, d1: u8) -> Option<u64> {
+    let n = v.len()
+    let i = from
+    let in_quote: u8 = 0u8
+    while i + 1u64 < n {
+        let c = v[i]
+        if in_quote != 0u8 {
+            if c == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if c == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            in_quote = c
+            i += 1u64
+            continue
+        }
+        if c == d0 && v[i + 1u64] == d1 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
 }
 
 priv fn trim_trailing_ws(s: str) -> str {
@@ -618,7 +741,7 @@ priv fn trim_leading_ws(s: str) -> str {
     slice_str(s, start, s.len())
 }
 
-priv fn find_endraw(input: str, from: u64) -> Option<(u64, u64, bool)> {
+priv fn find_endraw(input: str, v: [u8], from: u64) -> Option<(u64, u64, bool, bool)> {
     let i = from
     let n = input.len()
     while i + 1 < n {
@@ -637,17 +760,19 @@ priv fn find_endraw(input: str, from: u64) -> Option<(u64, u64, bool)> {
         }
         let inner_start = p + 2
         let inner_end = close
+        let trim_l = false
         let trim_r = false
-        if inner_start < inner_end && input.byte(inner_start) == 45u8 {
+        if inner_start < inner_end && v[inner_start] == 45u8 {
+            trim_l = true
             inner_start += 1
         }
-        if inner_end > inner_start && input.byte(inner_end - 1) == 45u8 {
+        if inner_end > inner_start && v[inner_end - 1] == 45u8 {
             inner_end -= 1
             trim_r = true
         }
-        let inner = slice_str(input, inner_start, inner_end).trim()
+        let inner = slice_bytes(v, inner_start, inner_end).trim()
         if inner == "endraw" {
-            return .Some((p, close + 2, trim_r))
+            return .Some((p, close + 2, trim_l, trim_r))
         }
         i = close + 2
     }
@@ -655,8 +780,10 @@ priv fn find_endraw(input: str, from: u64) -> Option<(u64, u64, bool)> {
 }
 
 priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.error.ZpkgError } {
+    let raw = std.bytes.of_str(input)
+    let v = raw.view_of()
     let toks: Vec<TplToken> = []
-    let n = input.len()
+    let n = v.len()
     let pos: u64 = 0
     let line: u64 = 1
     while pos < n {
@@ -664,8 +791,8 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
         let next_stmt = input.find_from("{%", pos) catch { NotFound { .. } => n }
         let next_tag = std.num.min(next_var, next_stmt)
         if next_tag > pos {
-            let txt = slice_str(input, pos, next_tag)
-            line += count_newlines(input, pos, next_tag)
+            let txt = slice_bytes(v, pos, next_tag)
+            line += count_newlines_bytes(v, pos, next_tag)
             toks.push(TplToken.Text { content: move txt })
             pos = next_tag
         }
@@ -675,8 +802,7 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
         let is_var = next_var == pos
         let tag_line = line
         if is_var {
-            let close = input.find_from("}}", pos + 2) catch { NotFound { .. } => n }
-            if close >= n {
+            let .Some(close) = find_close_delim_quote_aware(v, pos + 2u64, 125u8, 125u8) else {
                 fail zpkg.error.ZpkgError.TemplateError {
                     file: file_label.clone(),
                     line: tag_line,
@@ -687,21 +813,20 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
             let s1 = close
             let trim_l = false
             let trim_r = false
-            if s0 < s1 && input.byte(s0) == 45u8 {
+            if s0 < s1 && v[s0] == 45u8 {
                 trim_l = true
                 s0 += 1
             }
-            if s1 > s0 && input.byte(s1 - 1) == 45u8 {
+            if s1 > s0 && v[s1 - 1] == 45u8 {
                 trim_r = true
                 s1 -= 1
             }
-            let body = slice_str(input, s0, s1).trim()
-            line += count_newlines(input, pos, close + 2)
+            let body = slice_bytes(v, s0, s1).trim()
+            line += count_newlines_bytes(v, pos, close + 2)
             toks.push(TplToken.VarTag { body, line: tag_line, trim_l, trim_r })
             pos = close + 2
         } else {
-            let close = input.find_from("%}", pos + 2) catch { NotFound { .. } => n }
-            if close >= n {
+            let .Some(close) = find_close_delim_quote_aware(v, pos + 2u64, 37u8, 125u8) else {
                 fail zpkg.error.ZpkgError.TemplateError {
                     file: file_label.clone(),
                     line: tag_line,
@@ -712,40 +837,46 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
             let s1 = close
             let trim_l = false
             let trim_r = false
-            if s0 < s1 && input.byte(s0) == 45u8 {
+            if s0 < s1 && v[s0] == 45u8 {
                 trim_l = true
                 s0 += 1
             }
-            if s1 > s0 && input.byte(s1 - 1) == 45u8 {
+            if s1 > s0 && v[s1 - 1] == 45u8 {
                 trim_r = true
                 s1 -= 1
             }
-            let body = slice_str(input, s0, s1).trim()
-            line += count_newlines(input, pos, close + 2)
+            let body = slice_bytes(v, s0, s1).trim()
+            line += count_newlines_bytes(v, pos, close + 2)
             pos = close + 2
             if body == "raw" {
                 if trim_l && !toks.is_empty() {
                     let last_idx = toks.len() - 1
                     if toks[last_idx] is .Text { content } {
                         let trimmed_prev = trim_trailing_ws(content)
-                        let _ = try std.Vec.replace(mut toks, last_idx, TplToken.Text { content: move trimmed_prev })
+                        let _ = std.Vec.replace(mut toks, last_idx, TplToken.Text { content: move trimmed_prev }) catch { NotFound { .. } => TplToken.Text { content: "" } }
                     }
                 }
-                let found = find_endraw(input, pos)
-                let .Some((raw_end, after_endraw, end_trim_r)) = found else {
+                let found = find_endraw(input, v, pos)
+                let .Some((raw_end, after_endraw, end_trim_l, end_trim_r)) = found else {
                     fail zpkg.error.ZpkgError.TemplateError {
                         file: file_label.clone(),
                         line: tag_line,
                         msg: "unclosed '{% raw %}' block",
                     }
                 }
-                let raw_text = slice_str(input, pos, raw_end)
-                line += count_newlines(input, pos, after_endraw)
-                toks.push(TplToken.Text { content: move raw_text })
+                let raw_text = slice_bytes(v, pos, raw_end)
+                if trim_r {
+                    raw_text = trim_leading_ws(raw_text)
+                }
+                if end_trim_l {
+                    raw_text = trim_trailing_ws(raw_text)
+                }
+                line += count_newlines_bytes(v, pos, after_endraw)
+                toks.push(TplToken.RawText { content: move raw_text })
                 pos = after_endraw
                 if end_trim_r {
-                    while pos < n && is_ascii_ws(input.byte(pos)) {
-                        if input.byte(pos) == 10u8 {
+                    while pos < n && is_ascii_ws(v[pos]) {
+                        if v[pos] == 10u8 {
                             line += 1
                         }
                         pos += 1
@@ -756,7 +887,7 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
             }
         }
     }
-    // Apply trim_l / trim_r markers to adjacent Text tokens
+    // Apply trim_l / trim_r markers to adjacent Text tokens ONLY (never mutating RawText!)
     let trim_next = false
     let cleaned: Vec<TplToken> = []
     for tok in move toks {
@@ -766,12 +897,16 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
                 trim_next = false
                 cleaned.push(TplToken.Text { content: move c })
             }
+            .RawText { content } => {
+                trim_next = false
+                cleaned.push(TplToken.RawText { content: move content })
+            }
             .VarTag { body, line: l, trim_l, trim_r } => {
                 if trim_l && !cleaned.is_empty() {
                     let idx = cleaned.len() - 1
                     if cleaned[idx] is .Text { content } {
                         let t = trim_trailing_ws(content)
-                        let _ = try std.Vec.replace(mut cleaned, idx, TplToken.Text { content: move t })
+                        let _ = std.Vec.replace(mut cleaned, idx, TplToken.Text { content: move t }) catch { NotFound { .. } => TplToken.Text { content: "" } }
                     }
                 }
                 trim_next = trim_r
@@ -782,7 +917,7 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
                     let idx = cleaned.len() - 1
                     if cleaned[idx] is .Text { content } {
                         let t = trim_trailing_ws(content)
-                        let _ = try std.Vec.replace(mut cleaned, idx, TplToken.Text { content: move t })
+                        let _ = std.Vec.replace(mut cleaned, idx, TplToken.Text { content: move t }) catch { NotFound { .. } => TplToken.Text { content: "" } }
                     }
                 }
                 trim_next = trim_r
@@ -791,6 +926,16 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
         }
     }
     cleaned
+}
+
+priv fn match_stmt_keyword(body: str, kw: str) -> Option<str> {
+    if !body.starts_with(kw) || body.len() <= kw.len() {
+        return .None
+    }
+    if !is_ascii_ws(body.byte(kw.len())) {
+        return .None
+    }
+    .Some(slice_str(body, kw.len() + 1u64, body.len()).trim())
 }
 
 priv struct IfBranch {
@@ -809,12 +954,20 @@ priv fn parse_nodes(
     toks: [TplToken],
     mut pos: u64,
     stop_on_branch: bool,
+    depth: u64,
     file_label: str,
 ) -> (Vec<Node>, str, u64) fails { zpkg.error.ZpkgError } {
+    if depth > MAX_EVAL_DEPTH {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line: 1,
+            msg: "template block nesting depth limit exceeded",
+        }
+    }
     let nodes: Vec<Node> = []
     while pos < toks.len() {
         match toks[pos] {
-            .Text { content } => {
+            .Text { content } | .RawText { content } => {
                 nodes.push(Node.Text { content: content.clone() })
                 pos += 1
             }
@@ -823,8 +976,7 @@ priv fn parse_nodes(
                 pos += 1
             }
             .StmtTag { body, line, .. } => {
-                if body.starts_with("if ") {
-                    let cond = slice_str(body, 3, body.len()).trim()
+                if match_stmt_keyword(body, "if") is .Some(cond) {
                     let if_line = line
                     pos += 1
                     let branches: Vec<IfBranch> = []
@@ -833,15 +985,15 @@ priv fn parse_nodes(
                     let cur_line = if_line
                     let closed = false
                     while !closed {
-                        let (chunk, stop_tag, stop_line) = parse_nodes(toks, mut pos, true, file_label)?
+                        let (chunk, stop_tag, stop_line) = parse_nodes(toks, mut pos, true, depth + 1u64, file_label)?
                         branches.push(IfBranch { cond: cur_cond.clone(), line: cur_line, body: move chunk })
                         if stop_tag == "endif" {
                             closed = true
-                        } else if stop_tag.starts_with("elif ") {
-                            cur_cond = slice_str(stop_tag, 5, stop_tag.len()).trim()
+                        } else if match_stmt_keyword(stop_tag, "elif") is .Some(next_cond) {
+                            cur_cond = next_cond
                             cur_line = stop_line
                         } else if stop_tag == "else" {
-                            let (ebody, end_tag, _) = parse_nodes(toks, mut pos, true, file_label)?
+                            let (ebody, end_tag, _) = parse_nodes(toks, mut pos, true, depth + 1u64, file_label)?
                             if end_tag != "endif" {
                                 fail zpkg.error.ZpkgError.TemplateError {
                                     file: file_label.clone(),
@@ -860,7 +1012,7 @@ priv fn parse_nodes(
                         }
                     }
                     nodes.push(Node.If { branches, else_body, line: if_line })
-                } else if body == "endif" || body == "else" || body.starts_with("elif ") {
+                } else if body == "endif" || body == "else" || match_stmt_keyword(body, "elif").is_some() {
                     if !stop_on_branch {
                         fail zpkg.error.ZpkgError.TemplateError {
                             file: file_label.clone(),
@@ -887,8 +1039,16 @@ priv fn render_nodes(
     nodes: [Node],
     vars: std.OrderedMap<str, str>,
     file_label: str,
+    depth: u64,
     mut out: std.bytes.Bytes,
 ) fails { zpkg.error.ZpkgError } {
+    if depth > MAX_EVAL_DEPTH {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line: 1,
+            msg: "template render nesting depth limit exceeded",
+        }
+    }
     for node in nodes {
         match node {
             .Text { content } => out.push_str(content),
@@ -899,14 +1059,14 @@ priv fn render_nodes(
             .If { branches, else_body, .. } => {
                 let matched = for br in branches {
                     if eval_condition(br.cond, vars, file_label, br.line)? {
-                        render_nodes(br.body.view_of(), vars, file_label, mut out)?
+                        render_nodes(br.body.view_of(), vars, file_label, depth + 1u64, mut out)?
                         break true
                     }
                 } else {
                     false
                 }
                 if !matched {
-                    render_nodes(else_body.view_of(), vars, file_label, mut out)?
+                    render_nodes(else_body.view_of(), vars, file_label, depth + 1u64, mut out)?
                 }
             }
         }
@@ -920,9 +1080,9 @@ pub fn render_str(
 ) -> str fails { zpkg.error.ZpkgError } {
     let toks = lex_template(input, file_label)?
     let pos: u64 = 0
-    let (nodes, _, _) = parse_nodes(toks.view_of(), mut pos, false, file_label)?
+    let (nodes, _, _) = parse_nodes(toks.view_of(), mut pos, false, 0u64, file_label)?
     let out = std.bytes.Bytes.with_capacity(input.len())
-    render_nodes(nodes.view_of(), vars, file_label, mut out)?
+    render_nodes(nodes.view_of(), vars, file_label, 0u64, mut out)?
     out.to_str() catch {
         std.Malformed { .. } => fail zpkg.error.ZpkgError.TemplateError {
             file: file_label.clone(),

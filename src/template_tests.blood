@@ -100,3 +100,35 @@ test "raw block handles unmatched opening stmt delimiter" {
     let tpl = "{% raw %}printf(\"{%\");{% endraw %}"
     assert render_str(tpl, vars, "t.c")? == "printf(\"{%\");"
 }
+
+test "template handles quoted delimiters, short-circuit and/or, raw trim isolation, filter escapes/arity, and UTF-8 snake" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("x", "a}}b")
+    vars.insert("s", "%}")
+    vars.insert("has_db", "false")
+    vars.insert("flag", "true")
+    vars.insert("a", "A")
+    vars.insert("ml", "l1\nl2")
+    vars.insert("uni", "café-app")
+
+    // Quote-aware tag closing
+    assert render_str("{{ x | replace(\"}}\", \"-\") }}", vars, "q.txt")? == "a-b"
+    assert render_str("{% if s == \"%}\" %}yes{% endif %}", vars, "q.txt")? == "yes"
+
+    // Short-circuit and / or must not fail on undefined RHS variable
+    assert render_str("{% if has_db and db_host == \"localhost\" %}yes{% else %}no{% endif %}", vars, "sc.txt")? == "no"
+    assert render_str("{% if flag or undefined_var == \"x\" %}yes{% else %}no{% endif %}", vars, "sc.txt")? == "yes"
+
+    // Raw block isolated from adjacent trim_r / trim_l; {%- endraw %} trims end of raw
+    assert render_str("{{ a -}}{% raw %}   hi   {% endraw %}{{- a }}", vars, "raw.txt")? == "A   hi   A"
+    assert render_str("{% raw %}hi   {%- endraw %}!", vars, "raw.txt")? == "hi!"
+
+    // Filter escape decoding, strict commas, and strict arity
+    assert render_str("{{ ml | replace(\"\\n\", \" \") }}", vars, "f.txt")? == "l1 l2"
+    assert (try render_str("{{ a | replace(\"a\"\"b\") }}", vars, "f.txt")).is_err()
+    assert (try render_str("{{ a | upper(\"extra\") }}", vars, "f.txt")).is_err()
+
+    // Tab whitespace after if and UTF-8 preservation in snake
+    assert render_str("{% if\tflag %}ok{% endif %}", vars, "w.txt")? == "ok"
+    assert render_str("{{ uni | snake }}", vars, "u.txt")? == "café_app"
+}

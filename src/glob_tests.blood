@@ -29,3 +29,14 @@ test "matches_any returns true when any pattern hits" {
     assert matches_any(pats.view_of(), ".DS_Store")
     assert !matches_any(pats.view_of(), "src/main.blood")
 }
+
+test "glob question mark matches single UTF-8 scalar and repeated double-stars avoid exponential blowup" {
+    assert matches_glob("?.txt", "é.txt")
+    assert !matches_glob("?.txt", "éa.txt")
+    assert matches_glob("a?b", "a🚀b")
+
+    let evil_pat = "**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/needle.txt"
+    let deep_path = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/miss.txt"
+    assert !matches_glob(evil_pat, deep_path)
+    assert matches_glob(evil_pat, "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/needle.txt")
+}

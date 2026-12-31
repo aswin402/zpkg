@@ -47,30 +47,37 @@ pub struct ComposedStack {
 pub fn deep_json_merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
     match (base, overlay) {
         (.Object { keys: bkeys, values: bvals }, .Object { keys: okeys, values: ovals }) => {
+            // O(B + O) index maps (last occurrence wins for duplicate keys)
+            let b_idx = Map.new<str, u64>()
+            for i in 0..bkeys.len() {
+                b_idx.insert(bkeys[i].clone(), i)
+            }
+            let o_idx = Map.new<str, u64>()
+            for j in 0..okeys.len() {
+                o_idx.insert(okeys[j].clone(), j)
+            }
             let out = std.json.object()
             let seen = Set.new<str>()
             for i in 0..bkeys.len() {
                 let k = bkeys[i].clone()
-                let _ = seen.insert(k.clone())
-                // Check if overlay has the same key (last occurrence wins)
-                let found_idx: Option<u64> = .None
-                for j in 0..okeys.len() {
-                    if okeys[j] == k {
-                        found_idx = .Some(j)
-                    }
+                if seen.contains(k) {
+                    continue
                 }
-                if found_idx is .Some(j) {
-                    let merged = deep_json_merge(bvals[i], ovals[j])
+                let _ = seen.insert(k.clone())
+                let bi = b_idx.lookup(k) ?? i
+                if o_idx.lookup(k) is .Some(oj) {
+                    let merged = deep_json_merge(bvals[bi], ovals[oj])
                     out.push(k, merged)
                 } else {
-                    out.push(k, bvals[i].clone())
+                    out.push(k, bvals[bi].clone())
                 }
             }
             for j in 0..okeys.len() {
                 let k = okeys[j].clone()
                 if !seen.contains(k) {
                     let _ = seen.insert(k.clone())
-                    out.push(k, ovals[j].clone())
+                    let oj = o_idx.lookup(k) ?? j
+                    out.push(k, ovals[oj].clone())
                 }
             }
             out.finish()
@@ -290,8 +297,11 @@ priv fn resolve_vars_for_stack(
         } else {
             .None
         }
-        let final_val = match val_with_def {
-            .Some(v) => v,
+        match val_with_def {
+            .Some(v) => {
+                validate_var_value(vdef, v)?
+                resolved.insert(vdef.name.clone(), move v)
+            }
             .None => {
                 if vdef.required {
                     fail zpkg.error.ZpkgError.InvalidManifest {
@@ -299,11 +309,11 @@ priv fn resolve_vars_for_stack(
                         msg: "missing required variable '${vdef.name}' (pass --var ${scoped_key}=<value>)",
                     }
                 }
-                ""
+                // Optional unset bool defaults to "false"; optional unset str/choice stays "" without failing validation
+                let unset_val = if vdef.var_type == zpkg.manifest.VarType.Bool { "false" } else { "" }
+                resolved.insert(vdef.name.clone(), unset_val)
             }
         }
-        validate_var_value(vdef, final_val)?
-        resolved.insert(vdef.name.clone(), move final_val)
     }
     resolved
 }
@@ -368,61 +378,63 @@ priv fn file_rule_for(
 priv fn overlay_virtual_file(
     mut files: std.OrderedMap<str, VirtualFile>,
     rel_path: str,
-    incoming: VirtualFile,
+    move incoming: VirtualFile,
 ) fails { zpkg.error.ZpkgError } {
-    if files.get_cloned(rel_path) is .Some(existing) {
-        match incoming.merge {
-            .Replace => files.insert(rel_path.clone(), incoming.clone()),
-            .SkipIfExists => {}
-            .Append => {
-                if existing.is_binary || incoming.is_binary {
-                    fail zpkg.error.ZpkgError.InvalidManifest {
-                        path: rel_path.clone(),
-                        msg: "cannot apply 'append' merge mode to binary file '$rel_path'",
-                    }
+    if !files.contains(rel_path) {
+        files.insert(rel_path.clone(), move incoming)
+        return
+    }
+    match incoming.merge {
+        .Replace => files.insert(rel_path.clone(), move incoming),
+        .SkipIfExists => {}
+        .Append => {
+            let existing = files.get(rel_path) catch { NotFound { .. } => return }
+            if existing.is_binary || incoming.is_binary {
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path: rel_path.clone(),
+                    msg: "cannot apply 'append' merge mode to binary file '$rel_path'",
                 }
-                let base_s = std.text.from_utf8(existing.bytes) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing file is not valid UTF-8" }
-                }
-                let add_s = std.text.from_utf8(incoming.bytes) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay file is not valid UTF-8" }
-                }
-                let combined = append_text(base_s, add_s)
-                files.insert(rel_path.clone(), VirtualFile {
-                    bytes: std.bytes.of_str(combined),
-                    is_binary: false,
-                    executable: existing.executable || incoming.executable,
-                    merge: zpkg.manifest.MergeMode.Append,
-                    origin_source: incoming.origin_source.clone(),
-                })
             }
-            .JsonMerge => {
-                let base_s = std.text.from_utf8(existing.bytes) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing JSON file is not valid UTF-8" }
-                }
-                let ov_s = std.text.from_utf8(incoming.bytes) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay JSON file is not valid UTF-8" }
-                }
-                let base_v = std.json.Value.parse(base_s) catch {
-                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "invalid base JSON in '$rel_path': $e" }
-                }
-                let ov_v = std.json.Value.parse(ov_s) catch {
-                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "invalid overlay JSON in '$rel_path': $e" }
-                }
-                let merged_v = deep_json_merge(base_v, ov_v)
-                let compact = merged_v.encode()
-                let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
-                files.insert(rel_path.clone(), VirtualFile {
-                    bytes: std.bytes.of_str("$pretty\n"),
-                    is_binary: false,
-                    executable: existing.executable || incoming.executable,
-                    merge: zpkg.manifest.MergeMode.JsonMerge,
-                    origin_source: incoming.origin_source.clone(),
-                })
+            let base_s = std.text.from_utf8(existing.bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing file is not valid UTF-8" }
             }
+            let add_s = std.text.from_utf8(incoming.bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay file is not valid UTF-8" }
+            }
+            let combined = append_text(base_s, add_s)
+            files.insert(rel_path.clone(), VirtualFile {
+                bytes: std.bytes.of_str(combined),
+                is_binary: false,
+                executable: existing.executable || incoming.executable,
+                merge: zpkg.manifest.MergeMode.Append,
+                origin_source: incoming.origin_source,
+            })
         }
-    } else {
-        files.insert(rel_path.clone(), incoming.clone())
+        .JsonMerge => {
+            let existing = files.get(rel_path) catch { NotFound { .. } => return }
+            let base_s = std.text.from_utf8(existing.bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing JSON file is not valid UTF-8" }
+            }
+            let ov_s = std.text.from_utf8(incoming.bytes) catch {
+                std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay JSON file is not valid UTF-8" }
+            }
+            let base_v = std.json.Value.parse(base_s) catch {
+                e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "invalid base JSON in '$rel_path': $e" }
+            }
+            let ov_v = std.json.Value.parse(ov_s) catch {
+                e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "invalid overlay JSON in '$rel_path': $e" }
+            }
+            let merged_v = deep_json_merge(base_v, ov_v)
+            let compact = merged_v.encode()
+            let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+            files.insert(rel_path.clone(), VirtualFile {
+                bytes: std.bytes.of_str("$pretty\n"),
+                is_binary: false,
+                executable: existing.executable || incoming.executable,
+                merge: zpkg.manifest.MergeMode.JsonMerge,
+                origin_source: incoming.origin_source,
+            })
+        }
     }
 }
 
@@ -459,16 +471,17 @@ priv fn render_stack_template_into(
         let raw_bytes = std.sys.Fs.read(full_path) catch {
             e => fail zpkg.error.io_err("read template file '$full_path'", e)
         }
+        let is_bin = zpkg.template.is_binary_bytes(raw_bytes.view_of())
         let skip_tpl = zpkg.glob.matches_any(manifest.template.skip.view_of(), raw_rel)
             || zpkg.glob.matches_any(manifest.template.skip.view_of(), rendered_rel)
-            || zpkg.template.is_binary_bytes(raw_bytes.view_of())
+            || is_bin
         let out_bytes: Vec<u8> = if skip_tpl {
             move raw_bytes
         } else {
             let text = std.text.from_utf8(raw_bytes) catch {
                 std.Malformed { .. } => {
                     // Treat non-UTF8 bytes as binary verbatim
-                    overlay_virtual_file(mut files, rendered_rel, VirtualFile {
+                    overlay_virtual_file(mut files, rendered_rel, move VirtualFile {
                         bytes: move raw_bytes,
                         is_binary: true,
                         executable,
@@ -481,9 +494,9 @@ priv fn render_stack_template_into(
             let rendered = zpkg.template.render_str(text, vars, raw_rel)?
             std.bytes.of_str(rendered)
         }
-        overlay_virtual_file(mut files, rendered_rel, VirtualFile {
+        overlay_virtual_file(mut files, rendered_rel, move VirtualFile {
             bytes: move out_bytes,
-            is_binary: skip_tpl,
+            is_binary: is_bin,
             executable,
             merge,
             origin_source: resolved.canonical_source.clone(),
@@ -607,7 +620,11 @@ priv fn resolve_layer_node(
     mut out_ctx: zpkg.manifest.StackContext,
 ) -> (zpkg.manifest.StackManifest, std.OrderedMap<str, str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
     let manifest = load_stack_manifest(resolved.stack_dir)?
-    let node_key = "${resolved.canonical_source}::${resolved.subdir}"
+    let node_key = if resolved.is_local {
+        resolved.stack_dir.clone()
+    } else {
+        zpkg.source_parse.normalize_git_url(resolved.canonical_source)
+    }
     let node_label = if scope_alias.is_empty() { manifest.name.clone() } else { scope_alias.clone() }
 
     // Check cycle against active recursion stack
@@ -675,20 +692,30 @@ priv fn resolve_layer_node(
 
         // Resolve child source: relative path inside same git/local stack stays inside the same tree & trust
         let child_resolved = if is_rel && !resolved.is_local {
-            let rel_dir = std.path.normalize(std.path.join(resolved.stack_dir, child_raw))
-            if (try std.sys.Fs.stat(rel_dir)) is .Ok(st) {
-                if st.kind == std.sys.FileKind.Symlink {
-                    fail zpkg.error.ZpkgError.SymlinkRejected { path: rel_dir }
-                }
+            let (c_url, c_sub) = match effective_spec {
+                .Git { url, subdir, .. } => (url, subdir),
+                _ => (resolved.canonical_source.clone(), resolved.subdir.clone()),
+            }
+            let tree_root = if resolved.subdir.is_empty() {
+                resolved.stack_dir.clone()
+            } else if resolved.stack_dir.ends_with("/${resolved.subdir}") {
+                let cut = resolved.stack_dir.len() - resolved.subdir.len() - 1u64
+                resolved.stack_dir[0..cut].clone()
+            } else {
+                resolved.stack_dir.clone()
+            }
+            if !c_sub.is_empty() {
+                check_no_symlink_segments(tree_root, c_sub)?
+            }
+            let rel_dir = if c_sub.is_empty() {
+                tree_root.clone()
+            } else {
+                std.path.join(tree_root, c_sub)
             }
             check_no_symlink_segments(rel_dir, "stack.toml")?
             let has_m = std.sys.Fs.exists(std.path.join(rel_dir, "stack.toml")) catch { std.sys.IoError { .. } => false }
             if !has_m {
                 fail zpkg.error.ZpkgError.InvalidSource { msg: "no stack.toml in relative layer '$child_raw' ('$rel_dir')" }
-            }
-            let (c_url, c_sub) = match effective_spec {
-                .Git { url, subdir, .. } => (url, subdir),
-                _ => (resolved.canonical_source.clone(), resolved.subdir.clone()),
             }
             let canon = if c_sub.is_empty() { c_url } else { "$c_url//$c_sub" }
             zpkg.source.ResolvedSource {
