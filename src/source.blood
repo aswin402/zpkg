@@ -30,7 +30,16 @@ pub struct CacheEntryInfo {
 }
 
 pub fn git_run(args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { zpkg.error.ZpkgError } {
-    let full_args: Vec<str> = ["-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never"]
+    let full_args: Vec<str> = [
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.fd.allow=never",
+        "-c",
+        "credential.interactive=never",
+        "-c",
+        "core.askPass=/bin/false",
+    ]
     for a in args {
         full_args.push(a.clone())
     }
@@ -43,7 +52,7 @@ pub fn git_run(args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails 
         env: .None,
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: 0u64,
+        timeout_ns: 120_000_000_000u64,
     }
     let out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => fail zpkg.error.ZpkgError.GitError {
@@ -118,6 +127,10 @@ pub fn checkout_rev_dir(
     repo_url: str,
     rev: str,
 ) -> str needs { std.sys.Fs, std.sys.Process } fails { zpkg.error.ZpkgError } {
+    zpkg.source_parse.validate_git_ref(rev)?
+    if rev.is_empty() || rev.contains("/") || rev.contains("\\") || rev == "." || rev == ".." {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid git revision '$rev' for cache checkout" }
+    }
     let base = repo_cache_base(cfg, repo_url)
     let bare = std.path.join(base, "repo.git")
     let trees_dir = std.path.join(base, "trees")
@@ -131,10 +144,12 @@ pub fn checkout_rev_dir(
     std.sys.Fs.make_dir_all(trees_dir) catch {
         e => fail zpkg.error.io_err("create trees cache dir", e)
     }
-    let stage = std.path.join(trees_dir, ".stage-$rev")
-    let _ = try std.sys.Fs.remove_tree(stage)
+    let (pid, nonce) = std.sys.Fs.temp_seed(rev)
+    let stage = std.path.join(trees_dir, ".stage-$rev-$pid-$nonce")
+    errdefer {
+        let _ = try std.sys.Fs.remove_tree(stage)
+    }
     let _ = git_run(["clone", "--no-checkout", "--", bare, stage.clone()], "")?
-    zpkg.source_parse.validate_git_ref(rev)?
     let _ = git_run(["-C", stage.clone(), "checkout", "--detach", "--force", rev.clone(), "--"], "")?
     let dot_git = std.path.join(stage, ".git")
     let _ = try std.sys.Fs.remove_tree(dot_git)
@@ -188,12 +203,12 @@ pub fn resolve_upstream_target_ref(
     offline: bool,
     allow_prerelease: bool,
 ) -> (str, str) needs { std.sys.Process } fails { zpkg.error.ZpkgError } {
-    if !offline {
-        let _ = git_run(["--git-dir", repo_dir.clone(), "fetch", "--tags", "--prune", "origin", "+refs/heads/*:refs/heads/*"], "")?
-    }
-    // Pinned 40-char commit SHA stays pinned unless caller explicitly passes --ref
+    // Pinned commit SHA stays pinned unless caller explicitly passes --ref (skip redundant fetch)
     if zpkg.source_parse.is_commit_sha(current_ref) {
         return (current_ref.clone(), current_rev.clone())
+    }
+    if !offline {
+        let _ = git_run(["--git-dir", repo_dir.clone(), "fetch", "--tags", "--prune", "origin", "+refs/heads/*:refs/heads/*"], "")?
     }
     // SemVer tag auto-advance
     if parse_semver_tag(current_ref) is .Some(cur_ver) {
@@ -446,25 +461,29 @@ pub fn resolve_source(
 
 // ── Content-addressed base snapshots ─────────────────────────────────────
 
+priv fn hash_len_prefixed(mut hasher: std.hash.Blake3, bytes: [u8]) {
+    let lb = std.bytes.Bytes.with_capacity(8u64)
+    lb.push_u64_le(bytes.len())
+    hasher.update(lb.view_of())
+    hasher.update(bytes)
+}
+
 pub fn save_snapshot(
     cfg: zpkg.config.GlobalConfig,
     files: std.OrderedMap<str, SnapshotFile>,
 ) -> str needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
-    // Compute deterministic BLAKE3 over sorted keys
+    // Compute deterministic length-prefixed BLAKE3 over sorted keys
     let keys: Vec<str> = []
     files.for_each { k, _ => keys.push(k.clone()) }
     keys.sort()
 
     let hasher = std.hash.Blake3.new()
     for k in keys {
-        let f = files.get(k) catch { NotFound { .. } => continue }
-        hasher.update(std.bytes.of_str(k).view_of())
-        hasher.update([0u8])
+        let .Some(f) = files.get_view(k) else { continue }
+        hash_len_prefixed(mut hasher, std.bytes.of_str(k).view_of())
         hasher.update([if f.is_binary { 1u8 } else { 0u8 }, if f.executable { 1u8 } else { 0u8 }])
-        hasher.update(std.bytes.of_str(zpkg.manifest.merge_mode_str(f.mode)).view_of())
-        hasher.update([0u8])
-        hasher.update(f.bytes.view_of())
-        hasher.update([0u8])
+        hash_len_prefixed(mut hasher, std.bytes.of_str(zpkg.manifest.merge_mode_str(f.mode)).view_of())
+        hash_len_prefixed(mut hasher, f.bytes.view_of())
     }
     let raw_hash = hasher.finish()
     let hex = zpkg.digest.hex_bytes(raw_hash)
@@ -480,9 +499,12 @@ pub fn save_snapshot(
     std.sys.Fs.make_dir_all(snaps_dir) catch {
         e => fail zpkg.error.io_err("create snapshots dir", e)
     }
-    let stage = std.path.join(snaps_dir, ".stage-$hex")
+    let (pid, nonce) = std.sys.Fs.temp_seed(hex)
+    let stage = std.path.join(snaps_dir, ".stage-$hex-$pid-$nonce")
     let blobs = std.path.join(stage, "blobs")
-    let _ = try std.sys.Fs.remove_tree(stage)
+    errdefer {
+        let _ = try std.sys.Fs.remove_tree(stage)
+    }
     std.sys.Fs.make_dir_all(blobs) catch {
         e => fail zpkg.error.io_err("create snapshot stage dir", e)
     }
@@ -492,7 +514,7 @@ pub fn save_snapshot(
         w.field_array("files") { mut w =>
             for idx in 0..keys.len() {
                 let k = keys[idx]
-                let f = files.get(k) catch { NotFound { .. } => continue }
+                let .Some(f) = files.get_view(k) else { continue }
                 let blob_name = "$idx.bin"
                 let blob_path = std.path.join(blobs, blob_name)
                 std.sys.Fs.write_atomic(blob_path, f.bytes.view_of()) catch {
@@ -605,11 +627,14 @@ pub fn load_snapshot(
                     if !is_safe_blob_filename(blob) {
                         fail zpkg.error.ZpkgError.PathTraversal { path: "snapshot blob '$blob'" }
                     }
-                    let mode = match try zpkg.manifest.parse_merge_mode(mode_s) {
-                        .Ok(m) => m,
-                        .Err(_) => zpkg.manifest.MergeMode.Replace,
-                    }
+                    let mode = zpkg.manifest.parse_merge_mode(mode_s)?
                     let bpath = std.path.join(blobs, blob)
+                    let bst = std.sys.Fs.lstat(bpath) catch {
+                        e => fail zpkg.error.io_err("lstat snapshot blob '$bpath'", e)
+                    }
+                    if bst.kind == std.sys.FileKind.Symlink {
+                        fail zpkg.error.ZpkgError.SymlinkRejected { path: bpath }
+                    }
                     let data = std.sys.Fs.read(bpath) catch {
                         e => fail zpkg.error.io_err("read snapshot blob '$bpath'", e)
                     }
@@ -668,33 +693,55 @@ pub fn list_cache(cfg: zpkg.config.GlobalConfig) -> Vec<CacheEntryInfo> needs { 
     out
 }
 
-priv fn collect_active_snapshots(cwd: str) -> Set<str> needs { std.sys.Fs } {
+priv fn lower_hex(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw.view_of() {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn collect_active_snapshots(cwd: str) -> Set<str> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let keep = Set.new<str>()
     if cwd.is_empty() {
         return keep
     }
     let lock_path = std.path.join(cwd, "zpkg.json")
-    if !(std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }) {
-        return keep
+    match try std.sys.Fs.lstat(lock_path) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return keep
+            }
+            fail zpkg.error.io_err("stat '$lock_path'", e)
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: lock_path }
+            }
+        }
     }
-    let raw = std.sys.Fs.read(lock_path) catch { std.sys.IoError { .. } => return keep }
-    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => return keep }
-    let lock = match try zpkg.manifest.parse_project_lock(text, lock_path) {
-        .Ok(l) => l,
-        .Err(_) => return keep,
+    let raw = std.sys.Fs.read(lock_path) catch { e => fail zpkg.error.io_err("read '$lock_path'", e) }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: lock_path, msg: "zpkg.json is not valid UTF-8 (pass --force to clean snapshots anyway)" }
     }
+    let lock = zpkg.manifest.parse_project_lock(text, lock_path)?
     for entry in lock.applied {
         let s = entry.base_snapshot.trim()
         if s.starts_with("blake3:") {
             let b = std.bytes.of_str(s)
             let out = std.bytes.Bytes.with_capacity(b.len() - 7)
             out.push_bytes(b.view_of()[7..b.len()])
-            let hex = std.text.from_utf8_lossy(out.view_of())
+            let hex = lower_hex(std.text.from_utf8_lossy(out.view_of()))
             if !hex.is_empty() {
                 let _ = keep.insert(move hex)
             }
         } else if !s.is_empty() {
-            let _ = keep.insert(s)
+            let _ = keep.insert(lower_hex(s))
         }
     }
     keep
@@ -714,6 +761,9 @@ pub fn clean_cache(
         if (std.sys.Fs.exists(rdir) catch { std.sys.IoError { .. } => false }) {
             let entries = std.sys.Fs.list(rdir) catch { e => fail zpkg.error.io_err("list repos cache", e) }
             for e in entries {
+                if e.name.starts_with(".stage-") {
+                    continue
+                }
                 let p = std.path.join(rdir, e.name)
                 std.sys.Fs.remove_tree(p) catch { err => fail zpkg.error.io_err("remove cached repo", err) }
                 removed_repos += 1
@@ -721,12 +771,15 @@ pub fn clean_cache(
         }
     }
     if clean_snapshots {
-        let keep = if force { Set.new<str>() } else { collect_active_snapshots(cwd) }
+        let keep = if force { Set.new<str>() } else { collect_active_snapshots(cwd)? }
         let sdir = cfg.snapshots_dir()
         if (std.sys.Fs.exists(sdir) catch { std.sys.IoError { .. } => false }) {
             let entries = std.sys.Fs.list(sdir) catch { e => fail zpkg.error.io_err("list snapshots cache", e) }
             for e in entries {
-                if !force && keep.contains(e.name) {
+                if e.name.starts_with(".stage-") {
+                    continue
+                }
+                if !force && keep.contains(lower_hex(e.name)) {
                     continue
                 }
                 let p = std.path.join(sdir, e.name)

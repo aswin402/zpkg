@@ -213,3 +213,42 @@ test "load_snapshot rejects invalid digest hex, escaping blob, and escaping file
         assert (try load_snapshot(cfg, "blake3:$hex2")).is_err()
     }
 }
+
+test "clean_cache refuses to wipe snapshots when zpkg.json is corrupt and load_snapshot rejects symlinked blobs and unknown mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cache_corrupt_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        let f1 = std.OrderedMap.new<str, SnapshotFile>()
+        f1.insert("a.txt", SnapshotFile { bytes: std.bytes.of_str("hello"), is_binary: false, executable: false, mode: zpkg.manifest.MergeMode.Replace })
+        let snap = save_snapshot(cfg, f1)?
+
+        // Corrupt zpkg.json in project dir -> clean_cache without --force MUST fail and spare snap
+        let proj = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.Fs.write_atomic(std.path.join(proj, "zpkg.json"), std.bytes.of_str("{ broken").view_of())?
+        assert (try clean_cache(cfg, false, true, false, proj)).is_err()
+        assert load_snapshot(cfg, snap)?.is_some()
+
+        // Symlinked blob inside snapshot dir must be rejected
+        let secret = tmp.join("secret.txt")?
+        std.sys.Fs.write_atomic(secret, std.bytes.of_str("secret").view_of())?
+        let hex3 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let sdir3 = std.path.join(cfg.snapshots_dir(), hex3)
+        std.sys.Fs.make_dir_all(std.path.join(sdir3, "blobs"))?
+        std.sys.Fs.symlink(secret, std.path.join(sdir3, "blobs/0.bin"))?
+        let sym_m = r#"{"files": [{"path": "ok.txt", "is_binary": false, "executable": false, "mode": "replace", "blob": "0.bin"}]}"#
+        std.sys.Fs.write_atomic(std.path.join(sdir3, "manifest.json"), std.bytes.of_str(sym_m).view_of())?
+        assert (try load_snapshot(cfg, "blake3:$hex3")).is_err()
+
+        // Unknown mode in snapshot manifest must fail (not silently coerce to Replace)
+        let hex4 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let sdir4 = std.path.join(cfg.snapshots_dir(), hex4)
+        std.sys.Fs.make_dir_all(std.path.join(sdir4, "blobs"))?
+        std.sys.Fs.write_atomic(std.path.join(sdir4, "blobs/0.bin"), std.bytes.of_str("hi").view_of())?
+        let bad_mode_m = r#"{"files": [{"path": "ok.txt", "is_binary": false, "executable": false, "mode": "bogus", "blob": "0.bin"}]}"#
+        std.sys.Fs.write_atomic(std.path.join(sdir4, "manifest.json"), std.bytes.of_str(bad_mode_m).view_of())?
+        assert (try load_snapshot(cfg, "blake3:$hex4")).is_err()
+    }
+}

@@ -543,3 +543,65 @@ test "run_update persists zpkg.json for completed entry even if later entry fail
         assert lock.applied[0].stack_version == "0.2.0"
     }
 }
+
+test "drift semantic JSON equality ignores key order, append preserves indentation/duplicates, invalid UTF-8 fails loudly, and conflicts do not advance lock" {
+    provide { std.sys.Host } {
+        // 1. Order-insensitive semantic JSON equality -> no false conflict when user reorders keys
+        let b = std.json.Value.parse(r#"{"cfg": {"a": 1, "b": 2}}"#)?
+        let l = std.json.Value.parse(r#"{"cfg": {"b": 2, "a": 1}}"#)?
+        let t = std.json.Value.parse(r#"{"cfg": {"a": 1, "b": 3}}"#)?
+        let (merged, conflicts) = merge_json_3way(b, l, t)
+        assert conflicts.is_empty()
+        assert merged.encode().contains("\"b\":3")
+
+        // 2. Append 3-way preserves indentation and legitimate duplicate lines
+        let app_out = merge_append_3way("a\n", "  a\n# sep\nx\n# sep\ny\n", "b\n")
+        assert app_out.contains("  a")
+        // Both '# sep' occurrences preserved
+        let sep_count: u64 = 0
+        for line in app_out.lines() {
+            if line == "# sep" { sep_count += 1u64 }
+        }
+        assert sep_count == 2u64
+        assert app_out.contains("b")
+
+        // 3. Invalid UTF-8 in local JsonMerge file must fail cleanly (NEVER wipe with "{}")
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_drift_utf8_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        let brick = tmp.join("brick")?
+        wfile(std.path.join(brick, "stack.toml"), """
+name = "b"
+version = "0.1.0"
+kind = "layer"
+[[files]]
+glob = "cfg.json"
+merge = "json_merge"
+""")?
+        wfile(std.path.join(brick, "template/cfg.json"), r#"{"a": 1}"#)?
+        let proj = tmp.join("proj")?
+        wfile(std.path.join(proj, "cfg.json"), r#"{"u": 1}"#)?
+        let _ = zpkg.scaffold.run_apply(brick.clone(), proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        // Corrupt local cfg.json with invalid UTF-8 bytes and update upstream
+        let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8, 0x7bu8]
+        std.sys.Fs.write_atomic(std.path.join(proj, "cfg.json"), bad_bytes.view_of())?
+        wfile(std.path.join(brick, "template/cfg.json"), r#"{"a": 2}"#)?
+        assert (try run_update(proj.clone(), .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)).is_err()
+        assert std.sys.Fs.read(std.path.join(proj, "cfg.json"))? == bad_bytes
+
+        // 4. Unresolved conflict must NOT advance zpkg.json stack_version / base_snapshot
+        let st = tmp.join("st")?
+        wfile(std.path.join(st, "stack.toml"), "name = \"st\"\nversion = \"0.1.0\"\n")?
+        wfile(std.path.join(st, "template/f.txt"), "line1\n")?
+        let p2 = tmp.join("p2")?
+        let _ = zpkg.scaffold.run_new(.Some(st.clone()), .Some(p2.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        wfile(std.path.join(p2, "f.txt"), "local-change\n")?
+        wfile(std.path.join(st, "stack.toml"), "name = \"st\"\nversion = \"0.2.0\"\n")?
+        wfile(std.path.join(st, "template/f.txt"), "upstream-change\n")?
+        let rep = run_update(p2.clone(), .None, UpdateOptions { vars: std.OrderedMap.new<str, str>(), conflict: ConflictMode.Rej, yes: true }, cfg)?
+        assert rep.has_conflicts
+        let (_, lock2) = load_project_lock_file(p2)?
+        assert lock2.applied[0].stack_version == "0.1.0"
+    }
+}

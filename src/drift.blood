@@ -105,20 +105,63 @@ pub fn parse_conflict_mode(s: str) -> ConflictMode fails { zpkg.error.ZpkgError 
     }
 }
 
-// ── Semantic 3-way JSON object merge ─────────────────────────────────────
+// ── Semantic 3-way JSON object merge (O(N), order- & numeric-aware) ──────
 
-priv fn obj_lookup(v: std.json.Value, key: str) -> Option<std.json.Value> {
-    match v {
-        .Object { keys, values } => {
-            let found: Option<std.json.Value> = .None
-            for i in 0..keys.len() {
-                if keys[i] == key {
-                    found = .Some(values[i].clone())
+priv fn json_obj_index(keys: buf<str>) -> Map<str, u64> {
+    let idx = Map.new<str, u64>()
+    for i in 0..keys.len() {
+        idx.insert(keys[i].clone(), i)
+    }
+    idx
+}
+
+priv fn json_eq_semantic(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { .. }, .Number { .. }) => {
+            if a == b {
+                return true
+            }
+            if a.as_f64() is .Some(fa) {
+                if b.as_f64() is .Some(fb) {
+                    return fa == fb
                 }
             }
-            found
+            false
         }
-        _ => .None,
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !json_eq_semantic(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            let amap = json_obj_index(ak)
+            let bmap = json_obj_index(bk)
+            if amap.len() != bmap.len() {
+                return false
+            }
+            for i in 0..ak.len() {
+                let k = ak[i]
+                let ai = amap.lookup(k) ?? i
+                if ai != i {
+                    continue
+                }
+                let .Some(bi) = bmap.lookup(k) else { return false }
+                if !json_eq_semantic(av[ai], bv[bi]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -131,24 +174,28 @@ priv fn merge_json_3way_at(
     mut conflicts: Vec<str>,
 ) -> std.json.Value {
     match (base, local, target) {
-        (.Object { .. }, .Object { keys: lkeys, values: lvals }, .Object { keys: tkeys, values: tvals }) => {
+        (.Object { keys: bkeys, values: bvals }, .Object { keys: lkeys, values: lvals }, .Object { keys: tkeys, values: tvals }) => {
+            let b_idx = json_obj_index(bkeys)
+            let l_idx = json_obj_index(lkeys)
+            let t_idx = json_obj_index(tkeys)
             let out = std.json.object()
             let seen = Set.new<str>()
             for i in 0..lkeys.len() {
                 let k = lkeys[i].clone()
                 if seen.contains(k) { continue }
                 let _ = seen.insert(k.clone())
+                let li = l_idx.lookup(k) ?? i
                 let kpath = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
-                let lv = lvals[i].clone()
-                let bv_opt = obj_lookup(base, k)
-                let tv_opt = obj_lookup(target, k)
+                let lv = lvals[li].clone()
+                let bv_opt: Option<std.json.Value> = if b_idx.lookup(k) is .Some(bi) { .Some(bvals[bi].clone()) } else { .None }
+                let tv_opt: Option<std.json.Value> = if t_idx.lookup(k) is .Some(ti) { .Some(tvals[ti].clone()) } else { .None }
                 match (bv_opt, tv_opt) {
                     (.None, .None) => {
                         // User-only key
                         out.push(k, lv)
                     }
                     (.None, .Some(tv)) => {
-                        if lv == tv {
+                        if json_eq_semantic(lv, tv) {
                             out.push(k, tv)
                         } else if lv.is_object() && tv.is_object() {
                             let merged = merge_json_3way_at(kpath, std.json.object().finish(), lv, tv, prefer_upstream, mut conflicts)
@@ -161,7 +208,7 @@ priv fn merge_json_3way_at(
                         }
                     }
                     (.Some(bv), .None) => {
-                        if lv == bv || prefer_upstream {
+                        if json_eq_semantic(lv, bv) || prefer_upstream {
                             // Upstream removed unchanged key (or take-upstream) -> omit
                         } else {
                             conflicts.push(kpath)
@@ -169,11 +216,11 @@ priv fn merge_json_3way_at(
                         }
                     }
                     (.Some(bv), .Some(tv)) => {
-                        if bv == tv {
+                        if json_eq_semantic(bv, tv) {
                             out.push(k, lv)
-                        } else if lv == bv {
+                        } else if json_eq_semantic(lv, bv) {
                             out.push(k, tv)
-                        } else if lv == tv {
+                        } else if json_eq_semantic(lv, tv) {
                             out.push(k, tv)
                         } else if bv.is_object() && lv.is_object() && tv.is_object() {
                             let merged = merge_json_3way_at(kpath, bv, lv, tv, prefer_upstream, mut conflicts)
@@ -192,15 +239,16 @@ priv fn merge_json_3way_at(
                 let k = tkeys[j].clone()
                 if seen.contains(k) { continue }
                 let _ = seen.insert(k.clone())
+                let tj = t_idx.lookup(k) ?? j
                 let kpath = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
-                let tv = tvals[j].clone()
-                let bv_opt = obj_lookup(base, k)
+                let tv = tvals[tj].clone()
+                let bv_opt: Option<std.json.Value> = if b_idx.lookup(k) is .Some(bi) { .Some(bvals[bi].clone()) } else { .None }
                 match bv_opt {
                     .None => {
                         out.push(k, tv)
                     }
                     .Some(bv) => {
-                        if bv == tv {
+                        if json_eq_semantic(bv, tv) {
                             // User deleted an unchanged key -> keep deleted
                         } else if prefer_upstream {
                             out.push(k, tv)
@@ -213,11 +261,11 @@ priv fn merge_json_3way_at(
             out.finish()
         }
         (b, l, t) => {
-            if b == t {
+            if json_eq_semantic(b, t) {
                 l.clone()
-            } else if l == b {
+            } else if json_eq_semantic(l, b) {
                 t.clone()
-            } else if l == t {
+            } else if json_eq_semantic(l, t) {
                 t.clone()
             } else if prefer_upstream {
                 t.clone()
@@ -248,50 +296,71 @@ priv fn merge_json_3way_take_upstream(
     merge_json_3way_at("", base, local, target, true, mut conflicts)
 }
 
-// ── Semantic 3-way line-delta append merge ───────────────────────────────
+// ── Exact-line, multiplicity- & indentation-preserving 3-way append merge ─
+
+priv fn count_nonempty_lines(text: str) -> Map<str, u64> {
+    let counts = Map.new<str, u64>()
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            let cur = counts.lookup(line) ?? 0u64
+            counts.insert(line.clone(), cur + 1u64)
+        }
+    }
+    counts
+}
 
 pub fn merge_append_3way(base: str, local: str, target: str) -> str {
-    let base_set = Set.new<str>()
-    for line in base.lines() {
-        let t = line.trim()
-        if !t.is_empty() {
-            let _ = base_set.insert(t)
-        }
-    }
-    let target_set = Set.new<str>()
-    for line in target.lines() {
-        let t = line.trim()
-        if !t.is_empty() {
-            let _ = target_set.insert(t)
-        }
-    }
-    let removed = Set.new<str>()
-    for b in base_set.items_view() {
-        if !target_set.contains(b) {
-            let _ = removed.insert(b.clone())
+    let base_counts = count_nonempty_lines(base)
+    let target_counts = count_nonempty_lines(target)
+
+    // Exact removal quotas: lines removed between base and target
+    let removals = Map.new<str, u64>()
+    base_counts.for_each { k, bc =>
+        let tc = target_counts.lookup(k) ?? 0u64
+        if bc > tc {
+            removals.insert(k.clone(), bc - tc)
         }
     }
 
     let out_lines: Vec<str> = []
-    let present = Set.new<str>()
+    let kept_counts = Map.new<str, u64>()
     for line in local.lines() {
-        let t = line.trim()
-        if !t.is_empty() && removed.contains(t) {
-            continue
-        }
-        if !t.is_empty() {
-            let _ = present.insert(t)
+        if !line.trim().is_empty() {
+            let rem = removals.lookup(line) ?? 0u64
+            if rem > 0u64 {
+                removals.insert(line.clone(), rem - 1u64)
+                continue
+            }
+            let kc = kept_counts.lookup(line) ?? 0u64
+            kept_counts.insert(line.clone(), kc + 1u64)
         }
         out_lines.push(line.clone())
     }
+
+    // Exact additions introduced in target over base (respecting copies already in local)
+    let added_so_far = Map.new<str, u64>()
     for line in target.lines() {
-        let t = line.trim()
-        if t.is_empty() { continue }
-        if !base_set.contains(t) && !present.contains(t) {
-            let _ = present.insert(t)
-            out_lines.push(line.clone())
+        if line.trim().is_empty() {
+            continue
         }
+        let bc = base_counts.lookup(line) ?? 0u64
+        let tc = target_counts.lookup(line) ?? 0u64
+        if tc <= bc {
+            continue
+        }
+        let want_extra = tc - bc
+        let done_extra = added_so_far.lookup(line) ?? 0u64
+        if done_extra >= want_extra {
+            continue
+        }
+        let have_local = kept_counts.lookup(line) ?? 0u64
+        if have_local < tc {
+            out_lines.push(line.clone())
+            kept_counts.insert(line.clone(), have_local + 1u64)
+        }
+        added_so_far.insert(line.clone(), done_extra + 1u64)
     }
+
     let joined = std.text.join(out_lines, "\n")
     if !joined.is_empty() && (local.ends_with("\n") || target.ends_with("\n")) {
         "$joined\n"
@@ -490,6 +559,29 @@ priv enum WriteOp {
     WriteRej { rej_path: str, rej_bytes: Vec<u8> },
 }
 
+priv fn check_no_symlink_under_project(project_dir: str, rel: str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let cur = project_dir.clone()
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        cur = std.path.join(cur, part)
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: cur }
+                }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    return
+                }
+                fail zpkg.error.io_err("lstat '$cur'", e)
+            }
+        }
+    }
+}
+
 priv fn plan_and_optionally_apply_entry(
     project_dir: str,
     entry: zpkg.manifest.AppliedEntry,
@@ -498,7 +590,7 @@ priv fn plan_and_optionally_apply_entry(
     apply_changes: bool,
 ) -> (EntryDrift, zpkg.manifest.AppliedEntry, Vec<zpkg.layers.PlannedHook>, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
     let (base_opt, two_way, base_warnings) = reconstruct_base(entry, cfg, opts.offline)?
-    let (target_composed, new_ref, new_rev) = resolve_target(entry, opts, cfg, apply_changes)?
+    let (target_composed, new_ref, new_rev) = resolve_target(entry, opts, cfg, apply_changes && !opts.dry_run)?
 
     let warnings = base_warnings
     let drifts: Vec<FileDrift> = []
@@ -521,12 +613,23 @@ priv fn plan_and_optionally_apply_entry(
     let new_snap = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
 
     for rel in all_paths {
+        check_no_symlink_under_project(project_dir, rel)?
         let disk_path = std.path.join(project_dir, rel)
-        let local_opt: Option<Vec<u8>> = if (std.sys.Fs.exists(disk_path) catch { std.sys.IoError { .. } => false }) {
-            let b = std.sys.Fs.read(disk_path) catch { e => fail zpkg.error.io_err("read '$disk_path'", e) }
-            .Some(b)
-        } else {
-            .None
+        let local_opt: Option<Vec<u8>> = match try std.sys.Fs.lstat(disk_path) {
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    .None
+                } else {
+                    fail zpkg.error.io_err("lstat '$disk_path'", e)
+                }
+            }
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: disk_path }
+                }
+                let b = std.sys.Fs.read(disk_path) catch { e => fail zpkg.error.io_err("read '$disk_path'", e) }
+                .Some(b)
+            }
         }
         let target_opt = target_composed.files.get_cloned(rel)
 
@@ -589,9 +692,9 @@ priv fn plan_and_optionally_apply_entry(
                     if bf.bytes == tv.bytes {
                         continue
                     }
-                    let bs = std.text.from_utf8(bf.bytes) catch { std.Malformed { .. } => "{}" }
-                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => "{}" }
-                    let ts = std.text.from_utf8(tv.bytes) catch { std.Malformed { .. } => "{}" }
+                    let bs = std.text.from_utf8(bf.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "base JSON file is not valid UTF-8" } }
+                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local JSON file is not valid UTF-8" } }
+                    let ts = std.text.from_utf8(tv.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "upstream JSON file is not valid UTF-8" } }
                     let bv = std.json.Value.parse(bs) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid base JSON: $e" } }
                     let lv = std.json.Value.parse(ls) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid local JSON: $e" } }
                     let tv_val = std.json.Value.parse(ts) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid upstream JSON: $e" } }
@@ -614,15 +717,24 @@ priv fn plan_and_optionally_apply_entry(
                                 let fc = forced.encode()
                                 let fp = std.json.format_pretty(fc) catch { std.json.Bad { .. } => fc }
                                 let fb = std.bytes.of_str("$fp\n")
-                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: u, rej_path: "" })
+                                let fu = unified_str(lb.view_of(), fb.view_of(), "local/$rel", "upstream/$rel")
+                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.UpstreamUpdated, unified_diff: fu, rej_path: "" })
                                 ops.push((rel.clone(), WriteOp.Write { bytes: move fb, executable: tv.executable }))
                             }
                             .Rej => {
                                 has_unresolved_conflict = true
+                                let forced = merge_json_3way_take_upstream(bv, lv, tv_val)
+                                let fc = forced.encode()
+                                let fp = std.json.format_pretty(fc) catch { std.json.Bad { .. } => fc }
+                                let fb = std.bytes.of_str("$fp\n")
+                                let rej_diff = unified_str(merged_bytes.view_of(), fb.view_of(), "local/$rel", "upstream/$rel")
                                 let rej_rel = "$rel.zpkg.rej"
                                 warnings.push("JSON key conflict in '$rel' ($ckeys); wrote $rej_rel")
-                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Conflict, unified_diff: u, rej_path: rej_rel.clone() })
-                                ops.push((rel.clone(), WriteOp.WriteRej { rej_path: rej_rel, rej_bytes: tv.bytes.clone() }))
+                                drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Conflict, unified_diff: rej_diff.clone(), rej_path: rej_rel.clone() })
+                                if merged_bytes != lb {
+                                    ops.push((rel.clone(), WriteOp.Write { bytes: move merged_bytes, executable: tv.executable }))
+                                }
+                                ops.push((rel.clone(), WriteOp.WriteRej { rej_path: rej_rel, rej_bytes: std.bytes.of_str(rej_diff) }))
                             }
                             .Inline => {
                                 has_unresolved_conflict = true
@@ -634,8 +746,8 @@ priv fn plan_and_optionally_apply_entry(
                     continue
                 }
                 (.None, .Some(lb), .Some(tv)) => {
-                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => "{}" }
-                    let ts = std.text.from_utf8(tv.bytes) catch { std.Malformed { .. } => "{}" }
+                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local JSON file is not valid UTF-8" } }
+                    let ts = std.text.from_utf8(tv.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "upstream JSON file is not valid UTF-8" } }
                     let lv = std.json.Value.parse(ls) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid local JSON: $e" } }
                     let tv_val = std.json.Value.parse(ts) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid upstream JSON: $e" } }
                     let merged = zpkg.layers.deep_json_merge(lv, tv_val)
@@ -648,12 +760,12 @@ priv fn plan_and_optionally_apply_entry(
                 }
                 (.Some(bf), .Some(lb), .None) => {
                     // Upstream removed json_merge overlay: remove brick-owned keys only, preserve user's file & keys
-                    let bs = std.text.from_utf8(bf.bytes) catch { std.Malformed { .. } => "{}" }
-                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => "{}" }
+                    let bs = std.text.from_utf8(bf.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "base JSON file is not valid UTF-8" } }
+                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local JSON file is not valid UTF-8" } }
                     let bv = std.json.Value.parse(bs) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid base JSON: $e" } }
                     let lv = std.json.Value.parse(ls) catch { e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid local JSON: $e" } }
                     let empty_obj = std.json.object().finish()
-                    let (merged_v, jconflicts) = merge_json_3way(bv, lv, empty_obj.clone())
+                    let (merged_v, jconflicts) = merge_json_3way(bv, lv, empty_obj)
                     let final_v = if jconflicts.is_empty() {
                         merged_v
                     } else if opts.conflict == ConflictMode.TakeUpstream {
@@ -672,6 +784,18 @@ priv fn plan_and_optionally_apply_entry(
                         }
                     } else if opts.conflict == ConflictMode.KeepLocal {
                         drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Unchanged, unified_diff: "", rej_path: "" })
+                    } else if opts.conflict == ConflictMode.Rej {
+                        has_unresolved_conflict = true
+                        let forced_v = merge_json_3way_take_upstream(bv, lv, empty_obj)
+                        let fc = forced_v.encode()
+                        let fp = std.json.format_pretty(fc) catch { std.json.Bad { .. } => fc }
+                        let fb = std.bytes.of_str("$fp\n")
+                        let rej_diff = unified_str(out_b.view_of(), fb.view_of(), "local/$rel", "upstream/$rel")
+                        let rej_rel = "$rel.zpkg.rej"
+                        let ckeys = std.text.join(jconflicts, ", ")
+                        warnings.push("JSON key removal conflict in '$rel' ($ckeys); wrote $rej_rel")
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.Conflict, unified_diff: rej_diff.clone(), rej_path: rej_rel.clone() })
+                        ops.push((rel.clone(), WriteOp.WriteRej { rej_path: rej_rel, rej_bytes: std.bytes.of_str(rej_diff) }))
                     } else {
                         has_unresolved_conflict = true
                         let ckeys = std.text.join(jconflicts, ", ")
@@ -690,9 +814,9 @@ priv fn plan_and_optionally_apply_entry(
                     if bf.bytes == tv.bytes {
                         continue
                     }
-                    let bs = std.text.from_utf8_lossy(bf.bytes.view_of())
-                    let ls = std.text.from_utf8_lossy(lb.view_of())
-                    let ts = std.text.from_utf8_lossy(tv.bytes.view_of())
+                    let bs = std.text.from_utf8(bf.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "base append file is not valid UTF-8" } }
+                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local append file is not valid UTF-8" } }
+                    let ts = std.text.from_utf8(tv.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "upstream append file is not valid UTF-8" } }
                     let merged_s = merge_append_3way(bs, ls, ts)
                     let merged_b = std.bytes.of_str(merged_s)
                     if merged_b != lb {
@@ -702,9 +826,21 @@ priv fn plan_and_optionally_apply_entry(
                     }
                     continue
                 }
+                (.None, .Some(lb), .Some(tv)) => {
+                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local append file is not valid UTF-8" } }
+                    let ts = std.text.from_utf8(tv.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "upstream append file is not valid UTF-8" } }
+                    let merged_s = merge_append_3way("", ls, ts)
+                    let merged_b = std.bytes.of_str(merged_s)
+                    if merged_b != lb {
+                        let u = unified_str(lb.view_of(), merged_b.view_of(), "local/$rel", "merged/$rel")
+                        drifts.push(FileDrift { path: rel.clone(), status: FileStatus.AutoMerged, unified_diff: u, rej_path: "" })
+                        ops.push((rel.clone(), WriteOp.Write { bytes: move merged_b, executable: tv.executable }))
+                    }
+                    continue
+                }
                 (.Some(bf), .Some(lb), .None) => {
-                    let bs = std.text.from_utf8_lossy(bf.bytes.view_of())
-                    let ls = std.text.from_utf8_lossy(lb.view_of())
+                    let bs = std.text.from_utf8(bf.bytes) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "base append file is not valid UTF-8" } }
+                    let ls = std.text.from_utf8(lb) catch { std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "local append file is not valid UTF-8" } }
                     let merged_s = merge_append_3way(bs, ls, "")
                     let merged_b = std.bytes.of_str(merged_s)
                     if merged_b != lb {
@@ -887,7 +1023,7 @@ priv fn plan_and_optionally_apply_entry(
                 }
             }
         }
-        if !two_way {
+        if !two_way && !has_unresolved_conflict {
             let new_snap_digest = zpkg.source.save_snapshot(cfg, new_snap)?
             updated_entry = zpkg.manifest.AppliedEntry {
                 id: entry.id.clone(),

@@ -8,10 +8,14 @@ pub enum SourceSpec {
 }
 
 priv fn slice_owned(s: str, from: u64, to: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(to - from)
+    if from >= to || from >= s.len() {
+        return ""
+    }
+    let end = std.num.min(to, s.len())
+    let out = std.bytes.Bytes.with_capacity(end - from)
     let raw = std.bytes.of_str(s)
     let v = raw.view_of()
-    out.push_bytes(v[from..to])
+    out.push_bytes(v[from..end])
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -39,13 +43,13 @@ pub fn validate_git_ref(ref_name: str) fails { zpkg.error.ZpkgError } {
     if ref_name.is_empty() {
         return
     }
-    if ref_name.starts_with("-") {
-        fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid git ref '$ref_name': must not start with '-'" }
+    if ref_name.starts_with("-") || ref_name.contains("..") || ref_name.contains("@{") {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid git ref '$ref_name'" }
     }
     let raw = std.bytes.of_str(ref_name)
     for b in raw.view_of() {
-        if b == 0u8 || b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
-            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid control or whitespace byte in git ref '$ref_name'" }
+        if b < 33u8 || b == 127u8 || b == 126u8 || b == 94u8 || b == 58u8 || b == 92u8 || b == 42u8 || b == 63u8 || b == 91u8 {
+            fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid character or metacharacter in git ref '$ref_name'" }
         }
     }
 }
@@ -80,7 +84,9 @@ pub fn validate_contained_relpath(sub: str, allow_dot: bool, label: str) -> str 
             if clean.is_empty() {
                 fail zpkg.error.ZpkgError.PathTraversal { path: "$label: '$sub'" }
             }
-            clean = clean.slice(0, clean.len() - 1)
+            let _ = clean.pop() catch {
+                NotFound { .. } => fail zpkg.error.ZpkgError.PathTraversal { path: "$label: '$sub'" },
+            }
         } else {
             clean.push(part.clone())
         }
@@ -157,16 +163,18 @@ priv fn parse_shorthand(host: str, rest: str, ref_override: Option<str>, subdir_
     } else {
         repo
     }
+    if clean_repo.is_empty() || owner == "." || owner == ".." || clean_repo == "." || clean_repo == ".." {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid owner/repo in shorthand: '$rest'" }
+    }
     let url = "https://$host/$owner/$clean_repo.git"
     SourceSpec.Git { url, subdir: final_sub, ref_name: final_ref }
 }
 
 priv fn split_git_url_subdir(body: str) -> (str, str) {
     // Skip scheme's `://` if present when looking for `//subdir`
-    let search_from: u64 = 0
-    let scheme_pos = body.find("://") catch { NotFound { .. } => 0u64 }
-    if body.contains("://") {
-        search_from = scheme_pos + 3
+    let search_from: u64 = match try body.find("://") {
+        .Ok(scheme_pos) => scheme_pos + 3u64,
+        .Err(_) => 0u64,
     }
     let found = body.find_from("//", search_from) catch { NotFound { .. } => body.len() }
     if found < body.len() {
@@ -284,7 +292,7 @@ pub fn parse_source(
         return parse_shorthand("codeberg.org", slice_owned(s, 9, s.len()), ref_override, subdir_override)?
     }
     // 3. Full Git URLs
-    if s.starts_with("https://") || s.starts_with("http://") || s.starts_with("ssh://") || s.starts_with("git@") || s.starts_with("git+") {
+    if s.starts_with("https://") || s.starts_with("http://") || s.starts_with("ssh://") || s.starts_with("git://") || s.starts_with("git@") || s.starts_with("git+") {
         return parse_git_url(s, ref_override, subdir_override)?
     }
     // 4. Tap alias: `<name>[#ref]` or `<tap>/<name>[#ref]`
@@ -335,9 +343,8 @@ pub fn normalize_git_url(url: str) -> str {
         trimmed
     }
     // Lowercase scheme and host up to first `/` after `://`
-    if no_git.contains("://") {
-        let scheme_pos = no_git.find("://") catch { NotFound { .. } => 0u64 }
-        let host_start = scheme_pos + 3
+    if (try no_git.find("://")) is .Ok(scheme_pos) {
+        let host_start = scheme_pos + 3u64
         let host_end = no_git.find_from("/", host_start) catch { NotFound { .. } => no_git.len() }
         let out = std.bytes.Bytes.with_capacity(no_git.len())
         let raw = std.bytes.of_str(no_git)
@@ -350,14 +357,28 @@ pub fn normalize_git_url(url: str) -> str {
         }
         return out.to_str() catch { std.Malformed { .. } => no_git.clone() }
     }
+    // Lowercase SCP user@HOST:path hostname
+    if (try no_git.find("@")) is .Ok(at_pos) {
+        if (try no_git.find_from(":", at_pos + 1u64)) is .Ok(colon_pos) {
+            let out = std.bytes.Bytes.with_capacity(no_git.len())
+            let raw = std.bytes.of_str(no_git)
+            let v = raw.view_of()
+            out.push_bytes(v[0..at_pos + 1u64])
+            for i in at_pos + 1u64..colon_pos {
+                out.push_byte(ascii_lower_byte(v[i]))
+            }
+            out.push_bytes(v[colon_pos..no_git.len()])
+            return out.to_str() catch { std.Malformed { .. } => no_git.clone() }
+        }
+    }
     no_git
 }
 
 pub fn is_commit_sha(s: str) -> bool {
-    if s.len() != 40 {
+    if s.len() != 40u64 && s.len() != 64u64 {
         return false
     }
-    for i in 0..40u64 {
+    for i in 0..s.len() {
         let b = s.byte(i)
         let is_digit = b >= 48u8 && b <= 57u8
         let is_lo = b >= 97u8 && b <= 102u8

@@ -94,3 +94,14 @@ test "rejects git argument injection, ext helper, and leading-dash refs" {
     assert (try parse_source("https://github.com/owner/repo.git#-badref", .None, .None, .None)).is_err()
     assert (try parse_source("my-tap/stack#-badref", .None, .None, .None)).is_err()
 }
+
+test "parses git:// scheme, lowercases SCP host, rejects gh:org/.git and unsafe git ref metacharacters" {
+    let g = parse_source("git://example.com/org/repo.git//sub#v1.0.0", .None, .None, .None)?
+    assert g == SourceSpec.Git { url: "git://example.com/org/repo.git", subdir: "sub", ref_name: "v1.0.0" }
+    assert normalize_git_url("git@GITHUB.COM:Org/Repo.git") == "git@github.com:Org/Repo"
+    assert (try parse_source("gh:org/.git", .None, .None, .None)).is_err()
+    assert (try validate_git_ref("a..b")).is_err()
+    assert (try validate_git_ref("HEAD@{1}")).is_err()
+    assert (try validate_git_ref("main~1")).is_err()
+    assert (try validate_git_ref("main^1")).is_err()
+}

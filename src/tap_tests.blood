@@ -216,3 +216,17 @@ source = "ta/loop_a"
         assert (try zpkg.source.resolve_source(s_cyc, cfg, false)).is_err()
     }
 }
+
+test "tap rejects symlinked catalog.toml" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_tap_symcat_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext = tmp.join("ext_catalog.toml")?
+        std.sys.Fs.write_atomic(ext, std.bytes.of_str("name = \"ext\"\n").view_of())?
+        let tap_dir = tmp.join("sym_tap")?
+        std.sys.Fs.make_dir_all(tap_dir)?
+        std.sys.Fs.symlink(ext, std.path.join(tap_dir, "catalog.toml"))?
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+        assert (try tap_add(mut cfg, "sym", tap_dir, false, false)).is_err()
+    }
+}
