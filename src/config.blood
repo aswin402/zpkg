@@ -105,6 +105,51 @@ pub fn validate_tap_name(name: str) -> str fails { zpkg.error.ZpkgError } {
     clean
 }
 
+priv fn parse_config_file(home_dir: str, path: str) -> GlobalConfig needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail zpkg.error.io_err("read config.toml", e)
+    }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "config.toml is not valid UTF-8" }
+    }
+    let doc = toml.parse(text) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "$e" }
+    }
+    let default_trust = doc.get_bool("default_trust") ?? false
+    let taps: Vec<TapConfig> = []
+    if doc.get_array("taps") is .Some(items) {
+        for item in items {
+            let raw_name = item.get_str("name") ?? ""
+            let source = item.get_str("source") ?? ""
+            if raw_name.trim().is_empty() || source.trim().is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path: path.clone(),
+                    msg: "each [[taps]] entry requires non-empty 'name' and 'source'",
+                }
+            }
+            let name = validate_tap_name(raw_name)?
+            let trusted = item.get_bool("trusted") ?? false
+            taps.push(TapConfig { name, source, trusted })
+        }
+    }
+    GlobalConfig { home_dir: home_dir.clone(), default_trust, taps }
+}
+
+pub fn load_readonly(home_dir: str) -> GlobalConfig needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let cfg = GlobalConfig { home_dir: home_dir.clone(), default_trust: false, taps: [] }
+    let path = cfg.config_path()
+    let st_res = try std.sys.Fs.stat(path)
+    match st_res {
+        .Ok(_) => parse_config_file(home_dir, path)?,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return cfg
+            }
+            fail zpkg.error.io_err("check config.toml", e)
+        }
+    }
+}
+
 pub fn load_or_init(home_dir: str) -> GlobalConfig needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let cfg = GlobalConfig { home_dir: home_dir.clone(), default_trust: false, taps: [] }
     let path = cfg.config_path()
@@ -115,31 +160,5 @@ pub fn load_or_init(home_dir: str) -> GlobalConfig needs { std.sys.Fs } fails { 
         save(cfg)?
         return cfg
     }
-    let raw = std.sys.Fs.read(path) catch {
-        e => fail zpkg.error.io_err("read config.toml", e)
-    }
-    let text = std.text.from_utf8(raw) catch {
-        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path, msg: "config.toml is not valid UTF-8" }
-    }
-    let doc = toml.parse(text) catch {
-        e => fail zpkg.error.ZpkgError.InvalidManifest { path, msg: "$e" }
-    }
-    let default_trust = doc.get_bool("default_trust") ?? false
-    let taps: Vec<TapConfig> = []
-    if doc.get_array("taps") is .Some(items) {
-        for item in items {
-            let raw_name = item.get_str("name") ?? ""
-            let source = item.get_str("source") ?? ""
-            if raw_name.trim().is_empty() || source.trim().is_empty() {
-                fail zpkg.error.ZpkgError.InvalidManifest {
-                    path,
-                    msg: "each [[taps]] entry requires non-empty 'name' and 'source'",
-                }
-            }
-            let name = validate_tap_name(raw_name)?
-            let trusted = item.get_bool("trusted") ?? false
-            taps.push(TapConfig { name, source, trusted })
-        }
-    }
-    GlobalConfig { home_dir: home_dir.clone(), default_trust, taps }
+    parse_config_file(home_dir, path)?
 }

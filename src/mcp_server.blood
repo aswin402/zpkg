@@ -282,7 +282,12 @@ priv fn write_entry_drift(mut w: std.json.Writer, ed: zpkg.drift.EntryDrift) {
     }
 }
 
-priv fn load_cfg(opts: ServeOptions) -> zpkg.config.GlobalConfig needs { std.sys.Env, std.sys.Fs } fails { zpkg.error.ZpkgError } {
+priv fn load_cfg_readonly(opts: ServeOptions) -> zpkg.config.GlobalConfig needs { std.sys.Env, std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let home = zpkg.config.resolve_home(opts.home_opt)?
+    zpkg.config.load_readonly(home)?
+}
+
+priv fn load_cfg_writable(opts: ServeOptions) -> zpkg.config.GlobalConfig needs { std.sys.Env, std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let home = zpkg.config.resolve_home(opts.home_opt)?
     zpkg.config.load_or_init(home)?
 }
@@ -298,9 +303,8 @@ priv fn dispatch_tool_inner(
         return zpkg.doctor.encode_doctor_report_json(rep)
     }
 
-    let cfg = load_cfg(opts)?
-
     if name == "zpkg_list_stacks" {
+        let cfg = load_cfg_readonly(opts)?
         let kind_f: Option<zpkg.manifest.StackKind> = if arg_opt_str(args, "kind")? is .Some(ks) {
             .Some(zpkg.manifest.parse_stack_kind(ks, "mcp")?)
         } else {
@@ -332,6 +336,7 @@ priv fn dispatch_tool_inner(
     }
 
     if name == "zpkg_show_stack" {
+        let cfg = load_cfg_readonly(opts)?
         let src = arg_req_str(args, "source")?
         let rep = zpkg.scaffold.run_show(
             src,
@@ -380,6 +385,7 @@ priv fn dispatch_tool_inner(
     }
 
     if name == "zpkg_diff" {
+        let cfg = load_cfg_readonly(opts)?
         let dir = arg_opt_str(args, "dir")? ?? "."
         let uopts = zpkg.drift.UpdateOptions {
             ref_override: arg_opt_str(args, "ref")?,
@@ -411,6 +417,7 @@ priv fn dispatch_tool_inner(
     }
 
     if name == "zpkg_cache_list" {
+        let cfg = load_cfg_readonly(opts)?
         let items = zpkg.source.list_cache(cfg)?
         let w = std.json.Writer.new()
         w.object { mut w =>
@@ -436,6 +443,7 @@ priv fn dispatch_tool_inner(
                 msg: "server is running in --read-only mode; pass dry_run: true to preview or restart zpkg serve without --read-only",
             }
         }
+        let cfg = if opts.read_only || dry_run { load_cfg_readonly(opts)? } else { load_cfg_writable(opts)? }
         let src = arg_req_str(args, "source")?
         let sopts = zpkg.scaffold.ScaffoldOptions {
             ref_override: arg_opt_str(args, "ref")?,
@@ -444,8 +452,9 @@ priv fn dispatch_tool_inner(
             manager: arg_opt_str(args, "manager")?,
             custom_id: arg_opt_str(args, "id")?,
             force: arg_bool(args, "force", false)?,
-            // Trust is strictly controlled by server operator (--trust), NEVER by MCP tool args
+            // Trust is strictly controlled by server operator (--trust), NEVER by MCP tool args or local auto-trust
             trust: opts.trust,
+            require_explicit_trust: true,
             no_hooks: arg_bool(args, "no_hooks", false)?,
             no_install: arg_bool(args, "no_install", false)?,
             dry_run,
@@ -467,6 +476,7 @@ priv fn dispatch_tool_inner(
                 msg: "server is running in --read-only mode; pass dry_run: true to preview or restart zpkg serve without --read-only",
             }
         }
+        let cfg = if opts.read_only || dry_run { load_cfg_readonly(opts)? } else { load_cfg_writable(opts)? }
         let src = arg_req_str(args, "source")?
         let proj_dir = arg_opt_str(args, "dir")? ?? "."
         let sopts = zpkg.scaffold.ScaffoldOptions {
@@ -477,6 +487,7 @@ priv fn dispatch_tool_inner(
             custom_id: arg_opt_str(args, "id")?,
             force: arg_bool(args, "force", false)?,
             trust: opts.trust,
+            require_explicit_trust: true,
             no_hooks: arg_bool(args, "no_hooks", false)?,
             no_install: arg_bool(args, "no_install", false)?,
             dry_run,
@@ -497,6 +508,7 @@ priv fn dispatch_tool_inner(
                 msg: "server is running in --read-only mode; pass dry_run: true to preview or restart zpkg serve without --read-only",
             }
         }
+        let cfg = if opts.read_only || dry_run { load_cfg_readonly(opts)? } else { load_cfg_writable(opts)? }
         let dir = arg_opt_str(args, "dir")? ?? "."
         let conflict_s = arg_opt_str(args, "conflict")? ?? "inline"
         let conflict = zpkg.drift.parse_conflict_mode(conflict_s)?
@@ -508,6 +520,7 @@ priv fn dispatch_tool_inner(
             force: arg_bool(args, "force", false)?,
             dry_run,
             trust: opts.trust,
+            require_explicit_trust: true,
             no_hooks: arg_bool(args, "no_hooks", false)?,
             yes: true,
             offline: opts.offline,
@@ -544,24 +557,35 @@ priv fn dispatch_tool_inner(
     fail zpkg.error.ZpkgError.InvalidSource { msg: "unknown tool '$name'" }
 }
 
+priv fn handle_tool_raw(
+    name: str,
+    arguments_raw: str,
+    opts: ServeOptions,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args = std.json.Value.parse(arguments_raw) catch {
+        e => return mcp.Tool.Result.error("invalid JSON arguments: $e")
+    }
+    if !args.is_object() {
+        return mcp.Tool.Result.error("tool arguments must be a JSON object")
+    }
+    match try dispatch_tool_inner(name, args, opts) {
+        .Ok(json_str) => json_tool_result(json_str),
+        .Err(e) => mcp.Tool.Result.error("[${e.code()}] ${e.message()}"),
+    }
+}
+
 priv fn handle_tool_call(
     call: mcp.Tool.Call,
     opts: ServeOptions,
 ) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let args = std.json.Value.parse(call.arguments_raw) catch {
-        e => return mcp.Tool.Result.error("invalid JSON arguments: $e")
-    }
-    match try dispatch_tool_inner(call.name, args, opts) {
-        .Ok(json_str) => json_tool_result(json_str),
-        .Err(e) => mcp.Tool.Result.error("[${e.code()}] ${e.message()}"),
-    }
+    handle_tool_raw(call.name, call.arguments_raw, opts)
 }
 
 priv fn read_resource_text(
     uri: str,
     opts: ServeOptions,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { zpkg.error.ZpkgError } {
-    let cfg = load_cfg(opts)?
+    let cfg = load_cfg_readonly(opts)?
     if uri == "zpkg://config" {
         let w = std.json.Writer.new()
         w.object { mut w =>

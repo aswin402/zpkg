@@ -96,6 +96,8 @@ pub fn PickerState.handle_event(mut s: PickerState, ev: terminal.Event) -> tui.A
                 return tui.Action.None
             }
             let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+            let has_alt = (mods & terminal.MOD_ALT) != 0u8
+            let has_super = (mods & terminal.MOD_SUPER) != 0u8
             // Cancel on Esc or Ctrl+C
             if code == terminal.KEY_ESCAPE || (has_ctrl && (code == 99u32 || code == 67u32)) {
                 s.cancelled = true
@@ -147,8 +149,8 @@ pub fn PickerState.handle_event(mut s: PickerState, ev: terminal.Event) -> tui.A
                 }
                 return tui.Action.None
             }
-            // Printable character input (no Ctrl/Alt modifiers)
-            if !has_ctrl && is_printable_scalar(code) {
+            // Printable character input (no Ctrl/Alt/Super modifiers)
+            if !has_ctrl && !has_alt && !has_super && is_printable_scalar(code) {
                 let ch_s = std.text.from_scalar(code)
                 s.query.push(ch_s)
                 s.refilter()
@@ -157,10 +159,8 @@ pub fn PickerState.handle_event(mut s: PickerState, ev: terminal.Event) -> tui.A
             tui.Action.None
         }
         .Resize { rows, .. } => {
-            if rows > 8u32 {
-                s.visible_rows = (rows - 8u32).to_u64()
-                adjust_scroll(mut s)
-            }
+            s.visible_rows = if rows > 8u32 { (rows - 8u32).to_u64() } else { 1u64 }
+            adjust_scroll(mut s)
             tui.Action.Redraw
         }
         _ => tui.Action.None,

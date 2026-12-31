@@ -52,6 +52,7 @@ pub struct UpdateOptions {
     pub force: bool = false,
     pub dry_run: bool = false,
     pub trust: bool = false,
+    pub require_explicit_trust: bool = false,
     pub no_hooks: bool = false,
     pub yes: bool = false,
     pub offline: bool = false,
@@ -971,15 +972,19 @@ pub fn run_update(
         // Post-update hooks (skipped when unresolved conflicts exist unless --force)
         let hook_warnings: Vec<str> = []
         if !entry_conflicts || opts.force {
+            let h_opts = zpkg.scaffold.HookExecOptions {
+                dry_run: opts.dry_run,
+                trust: opts.trust,
+                require_explicit_trust: opts.require_explicit_trust,
+                no_hooks: opts.no_hooks,
+                yes: opts.yes,
+                json_mode: opts.json_mode,
+            }
             zpkg.scaffold.execute_hooks_for_phase(
                 hooks,
                 zpkg.manifest.HookPhase.PostUpdate,
                 project_dir,
-                opts.dry_run,
-                opts.trust,
-                opts.no_hooks,
-                opts.yes,
-                opts.json_mode,
+                h_opts,
                 mut all_commands,
                 mut hook_warnings,
             )?

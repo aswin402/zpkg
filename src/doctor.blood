@@ -66,7 +66,12 @@ priv fn first_line_trimmed(s: str) -> str {
     ""
 }
 
-priv fn run_version_probe(bin_path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+priv enum ProbeResult {
+    Ok { version: str },
+    Failed { reason: str },
+}
+
+priv fn run_version_probe(bin_path: str, args: Vec<str>) -> ProbeResult needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: bin_path.clone(),
         args: args.clone(),
@@ -74,21 +79,22 @@ priv fn run_version_probe(bin_path: str, args: Vec<str>) -> Option<str> needs { 
         env: .None,
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: 0u64,
+        timeout_ns: 5000000000u64,
     }
     let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return .None,
-        std.sys.Nonzero { .. } => return .None,
+        std.sys.IoError { .. } => return ProbeResult.Failed { reason: "failed to execute (I/O error or timeout)" },
+        std.sys.Nonzero { output } => {
+            let err_l = first_line_trimmed(output.stderr)
+            let msg = if err_l.is_empty() { "exited with non-zero status" } else { err_l }
+            return ProbeResult.Failed { reason: msg }
+        },
     }
     let line = first_line_trimmed(out.stdout)
     if !line.is_empty() {
-        return .Some(line)
+        return ProbeResult.Ok { version: line }
     }
     let err_line = first_line_trimmed(out.stderr)
-    if !err_line.is_empty() {
-        return .Some(err_line)
-    }
-    .None
+    ProbeResult.Ok { version: err_line }
 }
 
 priv fn check_tool(
@@ -101,20 +107,35 @@ priv fn check_tool(
 ) -> CheckItem needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     match find_executable_on_path(bin) {
         .Some(resolved) => {
-            let detail = if !version_args.is_empty() {
-                if run_version_probe(resolved, version_args) is .Some(ver) {
-                    "$ver ($resolved)"
-                } else {
-                    "found at $resolved"
+            if !version_args.is_empty() {
+                match run_version_probe(resolved, version_args) {
+                    .Ok { version } => {
+                        let detail = if version.is_empty() { "found at $resolved" } else { "$version ($resolved)" }
+                        return CheckItem {
+                            id: id.clone(),
+                            name: name.clone(),
+                            status: CheckStatus.Ok,
+                            detail,
+                            fix_hint: "",
+                        }
+                    }
+                    .Failed { reason } => {
+                        let st = if required { CheckStatus.Fail } else { CheckStatus.Warn }
+                        return CheckItem {
+                            id: id.clone(),
+                            name: name.clone(),
+                            status: st,
+                            detail: "'$bin' at $resolved failed probe: $reason",
+                            fix_hint: fix_hint.clone(),
+                        }
+                    }
                 }
-            } else {
-                "found at $resolved"
             }
             CheckItem {
                 id: id.clone(),
                 name: name.clone(),
                 status: CheckStatus.Ok,
-                detail,
+                detail: "found at $resolved",
                 fix_hint: "",
             }
         }
@@ -148,22 +169,66 @@ priv fn load_config_readonly(home_opt: Option<str>) -> (Option<zpkg.config.Globa
             )
         }
     }
+    match try std.sys.Fs.stat(home_dir) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                return (
+                    .None,
+                    CheckItem {
+                        id: "home_config",
+                        name: "zpkg home & config",
+                        status: CheckStatus.Fail,
+                        detail: "'$home_dir' exists but is not a directory",
+                        fix_hint: "Remove the file at '$home_dir' or pass a different --home <PATH>",
+                    },
+                )
+            }
+        }
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.NotFound {
+                return (
+                    .None,
+                    CheckItem {
+                        id: "home_config",
+                        name: "zpkg home & config",
+                        status: CheckStatus.Fail,
+                        detail: "cannot inspect '$home_dir': $e",
+                        fix_hint: "Check directory permissions on '$home_dir'",
+                    },
+                )
+            }
+        }
+    }
     let empty_cfg = zpkg.config.GlobalConfig { home_dir: home_dir.clone(), default_trust: false, taps: [] }
     let cfg_path = empty_cfg.config_path()
-    let has_cfg = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
-    if !has_cfg {
-        return (
-            .Some(empty_cfg),
-            CheckItem {
-                id: "home_config",
-                name: "zpkg home & config",
-                status: CheckStatus.Ok,
-                detail: "$home_dir (not yet initialized)",
-                fix_hint: "",
-            },
-        )
+    match try std.sys.Fs.stat(cfg_path) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return (
+                    .Some(empty_cfg),
+                    CheckItem {
+                        id: "home_config",
+                        name: "zpkg home & config",
+                        status: CheckStatus.Ok,
+                        detail: "$home_dir (not yet initialized)",
+                        fix_hint: "",
+                    },
+                )
+            }
+            return (
+                .None,
+                CheckItem {
+                    id: "home_config",
+                    name: "zpkg home & config",
+                    status: CheckStatus.Fail,
+                    detail: "cannot inspect '$cfg_path': $e",
+                    fix_hint: "Check permissions on '$cfg_path'",
+                },
+            )
+        }
+        .Ok(_) => {}
     }
-    match try zpkg.config.load_or_init(home_dir) {
+    match try zpkg.config.load_readonly(home_dir) {
         .Ok(cfg) => (
             .Some(cfg),
             CheckItem {
@@ -261,16 +326,49 @@ priv fn check_cache(cfg: zpkg.config.GlobalConfig) -> CheckItem needs { std.sys.
 
 priv fn check_project_lock(cfg: zpkg.config.GlobalConfig, project_dir: str) -> CheckItem needs { std.sys.Fs } {
     let dir = if project_dir.trim().is_empty() { "." } else { project_dir.trim() }
-    let lock_path = std.path.join(dir, "zpkg.json")
-    let exists = std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }
-    if !exists {
-        return CheckItem {
-            id: "project_lock",
-            name: "Project lock (zpkg.json)",
-            status: CheckStatus.Ok,
-            detail: "no zpkg.json in '$dir'",
-            fix_hint: "",
+    match try std.sys.Fs.stat(dir) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                return CheckItem {
+                    id: "project_lock",
+                    name: "Project lock (zpkg.json)",
+                    status: CheckStatus.Fail,
+                    detail: "project path '$dir' is not a directory",
+                    fix_hint: "Pass a valid project directory via --dir <PATH>",
+                }
+            }
         }
+        .Err(e) => {
+            return CheckItem {
+                id: "project_lock",
+                name: "Project lock (zpkg.json)",
+                status: CheckStatus.Fail,
+                detail: "cannot inspect project directory '$dir': $e",
+                fix_hint: "Verify that '$dir' exists and is readable",
+            }
+        }
+    }
+    let lock_path = std.path.join(dir, "zpkg.json")
+    match try std.sys.Fs.stat(lock_path) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return CheckItem {
+                    id: "project_lock",
+                    name: "Project lock (zpkg.json)",
+                    status: CheckStatus.Ok,
+                    detail: "no zpkg.json in '$dir'",
+                    fix_hint: "",
+                }
+            }
+            return CheckItem {
+                id: "project_lock",
+                name: "Project lock (zpkg.json)",
+                status: CheckStatus.Fail,
+                detail: "cannot inspect '$lock_path': $e",
+                fix_hint: "Check permissions on '$lock_path'",
+            }
+        }
+        .Ok(_) => {}
     }
     let raw = std.sys.Fs.read(lock_path) catch {
         e => {
@@ -368,7 +466,7 @@ pub fn run_doctor(
 ) -> DoctorReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let checks: Vec<CheckItem> = []
     checks.push(check_tool("git", "Git CLI", "git", ["--version"], true, "Install git and ensure it is on PATH"))
-    checks.push(check_tool("sh", "POSIX Shell", "sh", [], true, "Ensure a POSIX 'sh' binary is available on PATH"))
+    checks.push(check_tool("sh", "POSIX Shell", "sh", ["-c", "true"], true, "Ensure a POSIX 'sh' binary is available on PATH"))
     checks.push(check_tool("blood", "Blood Toolchain", "blood", ["--version"], false, "Install Blood if building native Blood stacks"))
 
     let (cfg_opt, home_check) = load_config_readonly(home_opt)

@@ -437,6 +437,11 @@ priv fn dispatch_matched(
     }
 
     if sub == ids.list_cmd {
+        if m_flag(m, ids.list_cmd, "interactive") {
+            fail zpkg.error.ZpkgError.InvalidSource {
+                msg: "zpkg list --interactive requires an interactive TTY (and cannot be combined with --json)",
+            }
+        }
         let kind_filter: Option<zpkg.manifest.StackKind> = if m_opt(m, ids.list_cmd, "kind") is .Some(ks) {
             .Some(zpkg.manifest.parse_stack_kind(ks, "cli")?)
         } else {
@@ -878,7 +883,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
 }
 
 priv fn should_use_tui(yes: bool, json_mode: bool) -> bool needs { std.sys.Stdio, std.sys.Env } {
-    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) {
+    if yes || json_mode || !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) {
         return false
     }
     let term = std.sys.Env.var("TERM") ?? ""

@@ -277,3 +277,17 @@ test "cli serve runs MCP initialize and zpkg_doctor end-to-end over stdio" {
         }
     }
 }
+
+test "cli list --interactive fails cleanly when not attached to an interactive TTY" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_listi_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+
+        let (c, out, _) = run_captured(["--home", home, "--json", "list", "--interactive"])?
+        assert c == 1u8
+        let j = std.json.Value.parse(out)?
+        let .Some(okv) = j.get_view("ok") else { assert false; return }
+        assert okv.as_bool() == .Some(false)
+    }
+}

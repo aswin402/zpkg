@@ -152,3 +152,48 @@ test "doctor detects missing git and sh when PATH is empty" {
         }
     }
 }
+
+test "doctor fails on nonexistent project dir, file-as-home, corrupt config.toml, and failing git binary" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_doc_edge_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let missing_proj = tmp.join("does_not_exist")?
+        let rep_miss = run_doctor(.Some(home.clone()), missing_proj)
+        assert !rep_miss.ok
+        let .Some(p_miss) = find_check(rep_miss, "project_lock") else { assert false; return }
+        assert p_miss.status == CheckStatus.Fail
+
+        // Corrupt config.toml fails home_config
+        wdoc(std.path.join(home, "config.toml"), "default_trust = [broken")?
+        let valid_dir = tmp.join("valid_dir")?
+        std.sys.Fs.make_dir_all(valid_dir)?
+        let rep_badcfg = run_doctor(.Some(home), valid_dir.clone())
+        assert !rep_badcfg.ok
+        let .Some(h_bad) = find_check(rep_badcfg, "home_config") else { assert false; return }
+        assert h_bad.status == CheckStatus.Fail
+
+        // Regular file passed as --home fails home_config
+        let file_home = tmp.join("file_home")?
+        wdoc(file_home.clone(), "not a dir")?
+        let rep_filehome = run_doctor(.Some(file_home), valid_dir.clone())
+        assert !rep_filehome.ok
+        let .Some(h_file) = find_check(rep_filehome, "home_config") else { assert false; return }
+        assert h_file.status == CheckStatus.Fail
+
+        // Executable git shim that exits nonzero must fail the git check
+        let fake_bin = tmp.join("fake_bin")?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        let bad_git = std.path.join(fake_bin, "git")
+        zpkg.scaffold.write_file_bytes(bad_git, std.bytes.of_str("#!/bin/sh\nexit 1\n").view_of(), true)?
+        let fake_env = std.sys.EnvMap.from([("PATH", fake_bin)])?
+        let clean_home = tmp.join("clean_home")?
+        provide { std.sys.Env.Fixed(move fake_env) } {
+            let rep_badgit = run_doctor(.Some(clean_home), valid_dir)
+            assert !rep_badgit.ok
+            let .Some(g_bad) = find_check(rep_badgit, "git") else { assert false; return }
+            assert g_bad.status == CheckStatus.Fail
+        }
+    }
+}

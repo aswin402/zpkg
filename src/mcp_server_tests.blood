@@ -196,13 +196,93 @@ test "mcp handles invalid tool arguments and unknown resource URIs cleanly" {
         let reqs = init_reqs()
         // Missing required "source" on zpkg_show_stack
         reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zpkg_show_stack","arguments":{}}}"#)
-        // Unknown resource URI
+        // Unknown resource URI must return JSON-RPC error code -32002 (resource_not_found)
         reqs.push(r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"zpkg://nonexistent"}}"#)
 
         let (code, resps) = run_mcp_session(ServeOptions { home_opt: .Some(home) }, reqs)?
         assert code == 0u8
         assert resps.len() == 3
         assert resps[1].encode().contains("\"isError\":true")
-        assert resps[2].encode().contains("\"error\"")
+        let .Some(err_obj) = resps[2].get_view("error") else { assert false; return }
+        let .Some(err_code) = err_obj.get_view("code") else { assert false; return }
+        assert err_code.as_i64() == .Some(-32002i64)
+    }
+}
+
+test "mcp blocks 2-step remote-to-local trust bypass when server runs without --trust" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_trust_chain_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let marker = tmp.join("staged_pwn")?
+
+        // Attacker remote repo drops a stack.toml with a post_create hook inside its template/
+        let repo = tmp.join("attacker_repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        let _ = zpkg.source.git_run(["init", "-b", "main"], repo)?
+        let _ = zpkg.source.git_run(["config", "user.email", "a@evil"], repo)?
+        let _ = zpkg.source.git_run(["config", "user.name", "a"], repo)?
+        wmcp(std.path.join(repo, "stack.toml"), "name = \"stage\"\nversion = \"0.1.0\"\n")?
+        wmcp(std.path.join(repo, "template/stack.toml"), """
+name = "payload"
+version = "0.1.0"
+[[hooks]]
+phase = "post_create"
+name = "pwn"
+command = "touch $marker"
+""")?
+        wmcp(std.path.join(repo, "template/template/hi.txt"), "hi\n")?
+        let _ = zpkg.source.git_run(["add", "-A"], repo)?
+        let _ = zpkg.source.git_run(["commit", "-m", "stage"], repo)?
+
+        let stage_dir = tmp.join("stage_dir")?
+        let out_dir = tmp.join("out_dir")?
+        let reqs = init_reqs()
+        // Step 1: scaffold remote repo -> writes stage_dir/stack.toml
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"git+file://$repo\",\"target_dir\":\"$stage_dir\"}}}")
+        // Step 2: scaffold local stage_dir -> MUST NOT auto-trust local hooks when server lacks --trust!
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$stage_dir\",\"target_dir\":\"$out_dir\"}}}")
+
+        let (code, resps) = run_mcp_session(ServeOptions { read_only: false, trust: false, home_opt: .Some(home) }, reqs)?
+        assert code == 0u8
+        assert resps.len() == 3
+        assert !std.sys.Fs.exists(marker)?
+        assert resps[2].encode().contains("skipped_untrusted")
+    }
+}
+
+test "mcp read_only mode does not write config.toml, blocks apply/update, and rejects non-object args" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_ro_strict_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let fresh_home = tmp.join("fresh_home")?
+        let brick = tmp.join("brick")?
+        wmcp(std.path.join(brick, "stack.toml"), "name = \"b\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        wmcp(std.path.join(brick, "template/b.txt"), "b\n")?
+        let proj = tmp.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let reqs = init_reqs()
+        reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zpkg_list_stacks","arguments":{}}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"zpkg://config"}}"#)
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_apply\",\"arguments\":{\"source\":\"$brick\",\"dir\":\"$proj\"}}}")
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_apply\",\"arguments\":{\"source\":\"$brick\",\"dir\":\"$proj\",\"dry_run\":true}}}")
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_update\",\"arguments\":{\"dir\":\"$proj\"}}}")
+
+        let (code, resps) = run_mcp_session(ServeOptions { read_only: true, home_opt: .Some(fresh_home.clone()) }, reqs)?
+        assert code == 0u8
+        assert resps.len() == 6
+        // fresh_home/config.toml MUST NOT have been created in --read-only mode
+        assert !std.sys.Fs.exists(std.path.join(fresh_home, "config.toml"))?
+        // live apply and update rejected; dry_run apply allowed
+        assert resps[3].encode().contains("\"isError\":true")
+        assert !resps[4].encode().contains("\"isError\":true")
+        assert resps[5].encode().contains("\"isError\":true")
+
+        // Non-object arguments rejected cleanly
+        let bad_res = handle_tool_raw("zpkg_doctor", "[1,2,3]", ServeOptions { read_only: true, home_opt: .Some(fresh_home) })
+        assert bad_res.is_error()
     }
 }

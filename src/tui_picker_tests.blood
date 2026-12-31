@@ -91,3 +91,39 @@ test "tui picker sanitizes terminal escape hazards in untrusted stack descriptio
     assert !frame.contains("]52;c;")
     assert app.contains("untrusted/demo")
 }
+
+test "tui picker ignores Alt/Release, handles UTF-8 backspace, scrolls >10 items, and clamps small resize" {
+    let items: Vec<zpkg.tap.TapStackHit> = []
+    for i in 0..12u64 {
+        items.push(mk_hit("tap", "stack-$i", zpkg.manifest.StackKind.Project, "Item $i", []))
+    }
+    let st = PickerState.new(items)
+
+    // Alt+x must NOT insert 'x' into query
+    assert st.handle_event(key_press(120u32, terminal.MOD_ALT)) == tui.Action.None
+    assert st.query == ""
+
+    // KEY_RELEASE must be ignored
+    assert st.handle_event(terminal.Event.Key { code: 97u32, mods: 0u8, kind: terminal.KEY_RELEASE }) == tui.Action.None
+    assert st.query == ""
+
+    // UTF-8 multibyte character (é = 0xE9) inserts and backspaces cleanly
+    assert st.handle_event(key_press(0xe9u32, 0u8)) == tui.Action.Redraw
+    assert st.query == "é"
+    assert st.handle_event(key_press(terminal.KEY_BACKSPACE, 0u8)) == tui.Action.Redraw
+    assert st.query == ""
+
+    // Ctrl+N navigates down past 8 visible rows and scrolls viewport; Ctrl+P navigates back up
+    for _ in 0..10u64 {
+        assert st.handle_event(key_press(110u32, terminal.MOD_CTRL)) == tui.Action.Redraw
+    }
+    assert st.selected == 10
+    assert st.scroll_offset >= 3
+    assert st.handle_event(key_press(112u32, terminal.MOD_CTRL)) == tui.Action.Redraw
+    assert st.selected == 9
+
+    // Small resize (rows <= 8) must clamp visible_rows to 1 and adjust scroll_offset cleanly
+    assert st.handle_event(terminal.Event.Resize { cols: 60u32, rows: 6u32, width: 0u32, height: 0u32, inband: false }) == tui.Action.Redraw
+    assert st.visible_rows == 1
+    assert st.scroll_offset == 9
+}

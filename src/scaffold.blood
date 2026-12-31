@@ -9,11 +9,22 @@ pub struct ScaffoldOptions {
     pub custom_id: Option<str> = .None,
     pub force: bool = false,
     pub trust: bool = false,
+    pub require_explicit_trust: bool = false,
     pub no_hooks: bool = false,
     pub no_install: bool = false,
     pub dry_run: bool = false,
     pub yes: bool = false,
     pub offline: bool = false,
+    pub json_mode: bool = false,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HookExecOptions {
+    pub dry_run: bool = false,
+    pub trust: bool = false,
+    pub require_explicit_trust: bool = false,
+    pub no_hooks: bool = false,
+    pub yes: bool = false,
     pub json_mode: bool = false,
 }
 
@@ -331,11 +342,7 @@ pub fn execute_hooks_for_phase(
     hooks: Vec<zpkg.layers.PlannedHook>,
     phase: zpkg.manifest.HookPhase,
     target_dir: str,
-    dry_run: bool,
-    trust_flag: bool,
-    no_hooks: bool,
-    yes: bool,
-    json_mode: bool,
+    exec_opts: HookExecOptions,
     mut actions: Vec<CommandAction>,
     mut warnings: Vec<str>,
 ) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
@@ -344,7 +351,7 @@ pub fn execute_hooks_for_phase(
         if ph.hook.phase != phase {
             continue
         }
-        if no_hooks {
+        if exec_opts.no_hooks {
             actions.push(CommandAction {
                 kind: "hook:$phase_s",
                 name: ph.hook.name.clone(),
@@ -354,8 +361,12 @@ pub fn execute_hooks_for_phase(
             })
             continue
         }
-        let is_trusted = ph.trusted || trust_flag
-        if dry_run {
+        let is_trusted = if exec_opts.require_explicit_trust {
+            exec_opts.trust
+        } else {
+            ph.trusted || exec_opts.trust
+        }
+        if exec_opts.dry_run {
             let st = if is_trusted { "planned" } else { "planned_untrusted" }
             actions.push(CommandAction {
                 kind: "hook:$phase_s",
@@ -366,7 +377,7 @@ pub fn execute_hooks_for_phase(
             })
             continue
         }
-        let allowed = is_trusted || prompt_confirm_trust(ph.origin_source, ph.hook.command, yes, json_mode)
+        let allowed = is_trusted || prompt_confirm_trust(ph.origin_source, ph.hook.command, exec_opts.yes, exec_opts.json_mode)
         if !allowed {
             warnings.push("skipped untrusted hook '${ph.hook.name}' from '${ph.origin_source}' (re-run with --trust): ${ph.hook.command}")
             actions.push(CommandAction {
@@ -438,7 +449,11 @@ priv fn execute_installs(
             })
             continue
         }
-        let is_trusted = pi.trusted || opts.trust
+        let is_trusted = if opts.require_explicit_trust {
+            opts.trust
+        } else {
+            pi.trusted || opts.trust
+        }
         if opts.dry_run {
             actions.push(CommandAction {
                 kind: "install",
@@ -538,13 +553,30 @@ pub fn run_new(
     let cmd_actions: Vec<CommandAction> = []
     let warnings: Vec<str> = []
 
+    let dry_hook_opts = HookExecOptions {
+        dry_run: true,
+        trust: opts.trust,
+        require_explicit_trust: opts.require_explicit_trust,
+        no_hooks: opts.no_hooks,
+        yes: opts.yes,
+        json_mode: opts.json_mode,
+    }
+    let live_hook_opts = HookExecOptions {
+        dry_run: false,
+        trust: opts.trust,
+        require_explicit_trust: opts.require_explicit_trust,
+        no_hooks: opts.no_hooks,
+        yes: opts.yes,
+        json_mode: opts.json_mode,
+    }
+
     if opts.dry_run {
         composed.files.for_each { path, _ =>
             file_actions.push(FileAction { path: path.clone(), action: "create" })
         }
-        execute_hooks_for_phase(composed.hooks, .PreCreate, target_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        execute_hooks_for_phase(composed.hooks, .PreCreate, target_dir, dry_hook_opts, mut cmd_actions, mut warnings)?
         execute_installs(composed.installs, target_dir, opts, mut cmd_actions, mut warnings)?
-        execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, dry_hook_opts, mut cmd_actions, mut warnings)?
         return ScaffoldReport {
             target_dir,
             stack_id: composed.root_manifest.name.clone(),
@@ -561,7 +593,7 @@ pub fn run_new(
     }
 
     // Run pre_create hooks; clean up empty newly created dir on failure
-    execute_hooks_for_phase(composed.hooks, .PreCreate, target_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings) catch {
+    execute_hooks_for_phase(composed.hooks, .PreCreate, target_dir, live_hook_opts, mut cmd_actions, mut warnings) catch {
         e => {
             if !dir_existed {
                 let entries = std.sys.Fs.list(target_dir) catch { std.sys.IoError { .. } => [] }
@@ -619,7 +651,7 @@ pub fn run_new(
     write_file_bytes(std.path.join(target_dir, "zpkg.json"), std.bytes.of_str(lock_json).view_of(), false)?
 
     execute_installs(composed.installs, target_dir, opts, mut cmd_actions, mut warnings)?
-    execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+    execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, live_hook_opts, mut cmd_actions, mut warnings)?
 
     ScaffoldReport {
         target_dir,
@@ -690,6 +722,23 @@ pub fn run_apply(
     let cmd_actions: Vec<CommandAction> = []
     let warnings: Vec<str> = []
 
+    let dry_hook_opts = HookExecOptions {
+        dry_run: true,
+        trust: opts.trust,
+        require_explicit_trust: opts.require_explicit_trust,
+        no_hooks: opts.no_hooks,
+        yes: opts.yes,
+        json_mode: opts.json_mode,
+    }
+    let live_hook_opts = HookExecOptions {
+        dry_run: false,
+        trust: opts.trust,
+        require_explicit_trust: opts.require_explicit_trust,
+        no_hooks: opts.no_hooks,
+        yes: opts.yes,
+        json_mode: opts.json_mode,
+    }
+
     if opts.dry_run {
         for rel in file_keys {
             let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
@@ -707,9 +756,9 @@ pub fn run_apply(
             }
             file_actions.push(FileAction { path: rel.clone(), action: act })
         }
-        execute_hooks_for_phase(composed.hooks, .PreApply, project_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        execute_hooks_for_phase(composed.hooks, .PreApply, project_dir, dry_hook_opts, mut cmd_actions, mut warnings)?
         execute_installs(composed.installs, project_dir, opts, mut cmd_actions, mut warnings)?
-        execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, true, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+        execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, dry_hook_opts, mut cmd_actions, mut warnings)?
         return ScaffoldReport {
             target_dir: project_dir.clone(),
             stack_id,
@@ -721,7 +770,7 @@ pub fn run_apply(
         }
     }
 
-    execute_hooks_for_phase(composed.hooks, .PreApply, project_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+    execute_hooks_for_phase(composed.hooks, .PreApply, project_dir, live_hook_opts, mut cmd_actions, mut warnings)?
 
     let tracked_files = std.OrderedMap.new<str, zpkg.manifest.TrackedFile>()
     let snap_files = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
@@ -829,7 +878,7 @@ pub fn run_apply(
     write_file_bytes(lock_path, std.bytes.of_str(lock_json).view_of(), false)?
 
     execute_installs(composed.installs, project_dir, opts, mut cmd_actions, mut warnings)?
-    execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, false, opts.trust, opts.no_hooks, opts.yes, opts.json_mode, mut cmd_actions, mut warnings)?
+    execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, live_hook_opts, mut cmd_actions, mut warnings)?
 
     ScaffoldReport {
         target_dir: project_dir.clone(),
