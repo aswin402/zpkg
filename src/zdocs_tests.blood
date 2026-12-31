@@ -285,3 +285,64 @@ auto_index = true
         assert (try list_docs(proj_sym, .None)).is_err()
     }
 }
+
+test "zdocs skips YAML frontmatter, escapes links/cells, and ignores fenced or injected zpkg:local markers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_zdocs_audit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj = tmp.join("proj")?
+        wzd(
+            std.path.join(proj, "zdocs/front.md"),
+            "---\ntitle: frontmatter-key\ntags: [a, b]\n---\n\n# Real Heading\n\nReal summary sentence.\n",
+        )?
+        wzd(
+            std.path.join(proj, "zdocs/my doc(1).md"),
+            "# Pipe | And `Tick`\n\nSummary with | pipe.\n",
+        )?
+
+        let (_, topics) = list_docs(proj, .None)?
+        assert topics.len() == 2
+        assert topics[0].id == "front"
+        assert topics[0].title == "Real Heading"
+        assert topics[0].summary == "Real summary sentence."
+
+        // Render INDEX.md and verify spaces/parens in link target are escaped
+        let _ = sync_docs_index(proj)?
+        let idx_path = std.path.join(proj, "zdocs/INDEX.md")
+        let idx1 = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        assert idx1.contains("./my%20doc%281%29.md")
+
+        // Prepend a fenced code block showing <!-- zpkg:local --> BEFORE the real marker
+        let poisoned = "```md\n<!-- zpkg:local -->\n```\n$idx1\nReal local note.\n"
+        wzd(idx_path.clone(), poisoned)?
+        let _ = sync_docs_index(proj)?
+        let idx2 = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        assert idx2.contains("Real local note.")
+        let h_count: u64 = 0
+        for l in idx2.lines() {
+            if l.contains("Project Knowledge Index") {
+                h_count += 1u64
+            }
+        }
+        assert h_count == 1u64
+
+        // Stack [context].notes containing LOCAL_MARKER must NOT corrupt subsequent syncs
+        let stack = tmp.join("marker_stack")?
+        wzd(std.path.join(stack, "stack.toml"), """
+name = "marker-stack"
+version = "0.1.0"
+[context]
+notes = ["Keep notes below <!-- zpkg:local -->", "<!-- zpkg:local -->"]
+""")?
+        wzd(std.path.join(stack, "template/zdocs/guide.md"), "# Guide\n\nOk.\n")?
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+        let p2 = tmp.join("proj_marker")?
+        let _ = zpkg.scaffold.run_new(.Some(stack), .Some(p2.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = sync_docs_index(p2.clone())?
+        let after_a = std.text.from_utf8(std.sys.Fs.read(std.path.join(p2, "zdocs/INDEX.md"))?)?
+        let _ = sync_docs_index(p2.clone())?
+        let after_b = std.text.from_utf8(std.sys.Fs.read(std.path.join(p2, "zdocs/INDEX.md"))?)?
+        assert after_a == after_b
+    }
+}

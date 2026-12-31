@@ -119,3 +119,36 @@ source = "./stacks/evil"
         assert saw_sym
     }
 }
+
+test "validate link scanner handles inline code, titles, parens, RFC 3986 URIs, ..foo.md filenames, and catalog source dot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_val_links_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_readonly(tmp.join("home")?)?
+
+        let stack = tmp.join("rich_docs")?
+        wval(std.path.join(stack, "stack.toml"), "name = \"rich\"\nversion = \"0.1.0\"\n")?
+        wval(
+            std.path.join(stack, "template/zdocs/guide.md"),
+            "# Guide\n\nIgnore inline code `[fake](./does_not_exist.md)` and ``[fake2](./nope.md)``.\n\nSee [titled](./target.md \"Title\"), [parens](./a(1).md), [uri](zpkg://context), and [dotfile](./..foo.md).\n\n~~~\n[fenced](./missing_in_tilde.md)\n~~~\n",
+        )?
+        wval(std.path.join(stack, "template/zdocs/target.md"), "# Target\n\nOk.\n")?
+        wval(std.path.join(stack, "template/zdocs/a(1).md"), "# Parens\n\nOk.\n")?
+        wval(std.path.join(stack, "template/zdocs/..foo.md"), "# DotFoo\n\nOk.\n")?
+
+        let rep = run_validate(stack, .None, .None, false, true, cfg)?
+        assert rep.ok
+
+        // Catalog with source = "." must validate the root directory stack (and fail when stack.toml is missing)
+        let dot_tap = tmp.join("dot_tap")?
+        wval(std.path.join(dot_tap, "catalog.toml"), """
+name = "dot-tap"
+[[stacks]]
+name = "root-stack"
+source = "."
+""")?
+        let rep_dot = run_validate(dot_tap, .None, .None, true, true, cfg)?
+        assert !rep_dot.ok
+        assert rep_dot.stacks_checked == 1u64
+    }
+}

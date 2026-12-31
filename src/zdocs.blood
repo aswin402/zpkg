@@ -48,7 +48,7 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
-priv fn check_no_symlink_segments(base_dir: str, rel_path: str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+pub fn check_no_symlink_segments(base_dir: str, rel_path: str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let parts = rel_path.split("/")
     let cur = base_dir.clone()
     for part in parts {
@@ -157,17 +157,70 @@ priv fn truncate_summary(s: str, max_bytes: u64) -> str {
     "${s[0..cut]}..."
 }
 
+priv fn fence_marker(trimmed: str) -> Option<(u8, u64)> {
+    if trimmed.len() < 3u64 {
+        return .None
+    }
+    let ch = trimmed.byte(0)
+    if ch != 96u8 && ch != 126u8 {
+        return .None
+    }
+    let n: u64 = 0
+    while n < trimmed.len() && trimmed.byte(n) == ch {
+        n += 1u64
+    }
+    if n < 3u64 {
+        return .None
+    }
+    .Some((ch, n))
+}
+
+priv fn is_closing_fence(trimmed: str, open_ch: u8, open_len: u64) -> bool {
+    if fence_marker(trimmed) is .Some((ch, n)) {
+        if ch == open_ch && n >= open_len {
+            let rest = trimmed[n..trimmed.len()].trim()
+            return rest.is_empty()
+        }
+    }
+    false
+}
+
 priv fn extract_heading_and_summary(content: str, fallback_id: str) -> (str, str) {
     let title = ""
     let summary = ""
+    let lines = content.lines()
+    let line_idx: u64 = 0
+    // Skip optional leading YAML frontmatter (`---` ... `---` or `...`)
+    if !lines.is_empty() && lines[0].trim() == "---" {
+        let j: u64 = 1
+        while j < lines.len() {
+            let t = lines[j].trim()
+            if t == "---" || t == "..." {
+                line_idx = j + 1u64
+                break
+            }
+            j += 1u64
+        }
+    }
     let in_code = false
-    for raw_line in content.lines() {
-        let line = raw_line.trim()
-        if line.starts_with("```") {
-            in_code = !in_code
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
+    while line_idx < lines.len() {
+        let line = lines[line_idx].trim()
+        line_idx += 1u64
+        if in_code {
+            if is_closing_fence(line, fence_ch, fence_len) {
+                in_code = false
+            }
             continue
         }
-        if in_code || line.is_empty() {
+        if fence_marker(line) is .Some((ch, n)) {
+            in_code = true
+            fence_ch = ch
+            fence_len = n
+            continue
+        }
+        if line.is_empty() {
             continue
         }
         if title.is_empty() && line.starts_with("# ") {
@@ -242,10 +295,10 @@ priv fn topic_has_tag(tags: Vec<str>, wanted: str) -> bool {
     false
 }
 
-pub fn list_docs(
+priv fn load_docs_with_content(
     project_dir: str,
     tag_filter: Option<str>,
-) -> (str, Vec<DocTopic>) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+) -> (str, Vec<(DocTopic, str)>) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
     let (docs_dir, lock_opt) = resolve_project_docs_dir(project_dir)?
     check_no_symlink_segments(project_dir, docs_dir)?
     let docs_root = std.path.join(project_dir, docs_dir)
@@ -269,7 +322,7 @@ pub fn list_docs(
     let raw_files: Vec<(str, str, u64)> = []
     walk_md_files(docs_root, "", mut raw_files)?
     let defs = fold_lock_topics(lock_opt)
-    let topics: Vec<DocTopic> = []
+    let loaded: Vec<(DocTopic, str)> = []
 
     for (rel, full, size) in raw_files {
         let bytes = std.sys.Fs.read(full) catch { e => fail zpkg.error.io_err("read '$full'", e) }
@@ -295,7 +348,19 @@ pub fn list_docs(
                 continue
             }
         }
-        topics.push(DocTopic { id, rel_path: rel.clone(), title, summary, tags, bytes: size })
+        loaded.push((DocTopic { id, rel_path: rel.clone(), title, summary, tags, bytes: size }, content))
+    }
+    (docs_dir, loaded)
+}
+
+pub fn list_docs(
+    project_dir: str,
+    tag_filter: Option<str>,
+) -> (str, Vec<DocTopic>) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let (docs_dir, loaded) = load_docs_with_content(project_dir, tag_filter)?
+    let topics: Vec<DocTopic> = []
+    for (t, _) in loaded {
+        topics.push(t.clone())
     }
     (docs_dir, topics)
 }
@@ -318,59 +383,49 @@ pub fn read_doc(
     }
     let clean_q = zpkg.source_parse.validate_contained_relpath(raw_q, false, "doc topic")?
     let stripped_q = strip_md_suffix(clean_q)
-    let (docs_dir, topics) = list_docs(project_dir, .None)?
+    let (docs_dir, loaded) = load_docs_with_content(project_dir, .None)?
 
-    let exact_hit: Option<DocTopic> = .None
-    let stem_hits: Vec<DocTopic> = []
-    for t in topics {
+    let exact_hit: Option<(DocTopic, str)> = .None
+    let stem_hits: Vec<(DocTopic, str)> = []
+    for (t, content) in loaded {
         if t.id == clean_q || t.rel_path == clean_q || t.id == stripped_q {
-            exact_hit = .Some(t.clone())
+            exact_hit = .Some((t.clone(), content.clone()))
             break
         }
         if topic_basename(t.id) == stripped_q {
-            stem_hits.push(t.clone())
+            stem_hits.push((t.clone(), content.clone()))
         }
     }
 
-    let chosen = if exact_hit is .Some(t) {
-        t
-    } else if stem_hits.len() == 1u64 {
-        stem_hits[0].clone()
-    } else if stem_hits.len() > 1u64 {
+    if exact_hit is .Some(pair) {
+        return pair
+    }
+    if stem_hits.len() == 1u64 {
+        return stem_hits[0].clone()
+    }
+    if stem_hits.len() > 1u64 {
         let names: Vec<str> = []
-        for s in stem_hits {
+        for (s, _) in stem_hits {
             names.push(s.id.clone())
         }
         fail zpkg.error.ZpkgError.InvalidSource {
             msg: "ambiguous doc topic '$query_topic'; candidates: ${std.text.join(names, ", ")}",
         }
-    } else {
-        fail zpkg.error.ZpkgError.InvalidSource {
-            msg: "doc topic '$query_topic' not found in '$docs_dir'",
-        }
     }
-
-    let full = std.path.join(std.path.join(project_dir, docs_dir), chosen.rel_path)
-    let st = std.sys.Fs.lstat(full) catch { e => fail zpkg.error.io_err("lstat '$full'", e) }
-    if st.kind == std.sys.FileKind.Symlink {
-        fail zpkg.error.ZpkgError.SymlinkRejected { path: full }
+    fail zpkg.error.ZpkgError.InvalidSource {
+        msg: "doc topic '$query_topic' not found in '$docs_dir'",
     }
-    let bytes = std.sys.Fs.read(full) catch { e => fail zpkg.error.io_err("read '$full'", e) }
-    let content = std.text.from_utf8(bytes) catch {
-        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: full, msg: "doc file is not valid UTF-8" }
-    }
-    (chosen, content)
 }
 
 pub fn search_docs(
     project_dir: str,
     query: str,
 ) -> (str, Vec<DocSearchHit>) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
-    let (docs_dir, topics) = list_docs(project_dir, .None)?
+    let (docs_dir, loaded) = load_docs_with_content(project_dir, .None)?
     let q = query.trim()
     if q.is_empty() {
         let all: Vec<DocSearchHit> = []
-        for t in topics {
+        for (t, _) in loaded {
             all.push(DocSearchHit { topic: t.clone(), score: 0i64, matches: [] })
         }
         return (docs_dir, all)
@@ -379,7 +434,7 @@ pub fn search_docs(
     // Score metadata via fuzzy matcher
     let matcher = fuzzy.Matcher.new(.Smart)
     let meta_lines: Vec<str> = []
-    for t in topics {
+    for (t, _) in loaded {
         let tags_s = std.text.join(t.tags, " ")
         meta_lines.push("${t.id} ${t.title} ${t.summary} $tags_s")
     }
@@ -391,14 +446,8 @@ pub fn search_docs(
 
     let q_low = ascii_lower(q)
     let hits: Vec<DocSearchHit> = []
-    for i in 0..topics.len() {
-        let t = topics[i].clone()
-        let full = std.path.join(std.path.join(project_dir, docs_dir), t.rel_path)
-        let bytes = std.sys.Fs.read(full) catch { e => fail zpkg.error.io_err("read '$full'", e) }
-        let content = std.text.from_utf8(bytes) catch {
-            std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: full, msg: "doc file is not valid UTF-8" }
-        }
-
+    for i in 0..loaded.len() {
+        let (t, content) = loaded[i].clone()
         let line_matches: Vec<DocSearchMatch> = []
         let line_no = 0u64
         for raw_line in content.lines() {
@@ -463,8 +512,75 @@ pub fn build_context_brief(
     }
 }
 
+priv fn sanitize_generated_inline(s: str) -> str {
+    s.replace(LOCAL_MARKER, "&lt;!-- zpkg:local --&gt;").replace("\r", "").replace("\n", " ")
+}
+
 priv fn escape_md_cell(s: str) -> str {
-    s.replace("|", "\\|").replace("\n", " ").replace("\r", "")
+    sanitize_generated_inline(s).replace("|", "\\|")
+}
+
+priv fn format_md_code_span(s: str) -> str {
+    let clean = escape_md_cell(s)
+    let max_run: u64 = 0
+    let cur: u64 = 0
+    let raw = std.bytes.of_str(clean)
+    for b in raw.view_of() {
+        if b == 96u8 {
+            cur += 1u64
+            if cur > max_run {
+                max_run = cur
+            }
+        } else {
+            cur = 0u64
+        }
+    }
+    let delim = ""
+    for _ in 0..(max_run + 1u64) {
+        delim.push("`")
+    }
+    let needs_pad = !clean.is_empty() && (clean.starts_with("`") || clean.ends_with("`"))
+    if needs_pad {
+        "$delim $clean $delim"
+    } else {
+        "$delim$clean$delim"
+    }
+}
+
+priv fn escape_md_link_target(rel_path: str) -> str {
+    let out = ""
+    let raw = std.bytes.of_str(rel_path)
+    let v = raw.view_of()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v[i]
+        let repl: Option<str> = if b == 32u8 {
+            .Some("%20")
+        } else if b == 40u8 {
+            .Some("%28")
+        } else if b == 41u8 {
+            .Some("%29")
+        } else if b == 60u8 {
+            .Some("%3C")
+        } else if b == 62u8 {
+            .Some("%3E")
+        } else {
+            .None
+        }
+        if repl is .Some(enc) {
+            if i > seg_start {
+                out.push(rel_path[seg_start..i])
+            }
+            out.push(enc)
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if seg_start < v.len() {
+        out.push(rel_path[seg_start..v.len()])
+    }
+    out
 }
 
 pub fn render_docs_index_markdown(
@@ -473,14 +589,14 @@ pub fn render_docs_index_markdown(
 ) -> str {
     let b = ""
     b.push("<!-- Auto-generated by zpkg docs sync. Keep custom notes below the zpkg:local marker line. -->\n")
-    b.push("# ${brief.project_name} — Project Knowledge Index (`${brief.docs_dir}`)\n\n")
+    b.push("# ${sanitize_generated_inline(brief.project_name)} — Project Knowledge Index (${format_md_code_span(brief.docs_dir)})\n\n")
     if !brief.context.summary.trim().is_empty() {
-        b.push("> ${brief.context.summary}\n\n")
+        b.push("> ${sanitize_generated_inline(brief.context.summary)}\n\n")
     }
     if !brief.applied.is_empty() {
         b.push("## Applied Stacks & Layers\n\n")
         for (id, ver, kind) in brief.applied {
-            b.push("- `$id` (`v$ver`, $kind)\n")
+            b.push("- ${format_md_code_span(id)} (`v${sanitize_generated_inline(ver)}`, $kind)\n")
         }
         b.push("\n")
     }
@@ -488,7 +604,7 @@ pub fn render_docs_index_markdown(
         b.push("## Key Paths\n\n")
         b.push("| Role | Path |\n| :--- | :--- |\n")
         brief.context.paths.for_each { k, v =>
-            b.push("| `${escape_md_cell(k)}` | `${escape_md_cell(v)}` |\n")
+            b.push("| ${format_md_code_span(k)} | ${format_md_code_span(v)} |\n")
         }
         b.push("\n")
     }
@@ -496,7 +612,7 @@ pub fn render_docs_index_markdown(
         b.push("## Commands\n\n")
         b.push("| Task | Command |\n| :--- | :--- |\n")
         brief.context.commands.for_each { k, v =>
-            b.push("| `${escape_md_cell(k)}` | `${escape_md_cell(v)}` |\n")
+            b.push("| ${format_md_code_span(k)} | ${format_md_code_span(v)} |\n")
         }
         b.push("\n")
     }
@@ -504,14 +620,14 @@ pub fn render_docs_index_markdown(
         b.push("## Approved Packages\n\n")
         b.push("| Package | Purpose |\n| :--- | :--- |\n")
         brief.context.packages.for_each { k, v =>
-            b.push("| `${escape_md_cell(k)}` | ${escape_md_cell(v)} |\n")
+            b.push("| ${format_md_code_span(k)} | ${escape_md_cell(v)} |\n")
         }
         b.push("\n")
     }
     if !brief.context.notes.is_empty() {
         b.push("## Project Invariants\n\n")
         for n in brief.context.notes {
-            b.push("- $n\n")
+            b.push("- ${sanitize_generated_inline(n)}\n")
         }
         b.push("\n")
     }
@@ -523,7 +639,9 @@ pub fn render_docs_index_markdown(
         for t in brief.topics {
             let tags_s = if t.tags.is_empty() { "-" } else { std.text.join(t.tags, ", ") }
             let sum_s = if t.summary.is_empty() { "-" } else { escape_md_cell(t.summary) }
-            b.push("| [`${t.id}`](./${t.rel_path}) | ${escape_md_cell(t.title)} | $sum_s | ${escape_md_cell(tags_s)} |\n")
+            let link_label = format_md_code_span(t.id).replace("[", "\\[").replace("]", "\\]")
+            let link_url = escape_md_link_target(t.rel_path)
+            b.push("| [$link_label](./$link_url) | ${escape_md_cell(t.title)} | $sum_s | ${escape_md_cell(tags_s)} |\n")
         }
         b.push("\n")
     }
@@ -547,13 +665,24 @@ priv fn extract_local_section(existing: str) -> Option<str> {
     let raw = std.bytes.of_str(existing)
     let len = raw.len()
     let line_start: u64 = 0
+    let in_code = false
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
     while line_start < len {
         let line_end = line_start
         while line_end < len && raw[line_end] != 10u8 {
             line_end += 1u64
         }
         let trimmed = existing[line_start..line_end].trim()
-        if trimmed == LOCAL_MARKER {
+        if in_code {
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_code = false
+            }
+        } else if fence_marker(trimmed) is .Some((ch, n)) {
+            in_code = true
+            fence_ch = ch
+            fence_len = n
+        } else if trimmed == LOCAL_MARKER {
             return .Some(existing[line_start..len].clone())
         }
         line_start = if line_end < len { line_end + 1u64 } else { len }

@@ -48,7 +48,7 @@ priv fn find_executable_on_path(bin: str) -> Option<str> needs { std.sys.Env, st
         let st = try std.sys.Fs.stat(resolved)
         if st is .Ok(s) {
             if s.kind == std.sys.FileKind.File && (s.mode & 73u16) != 0u16 {
-                return .Some(resolved)
+                return .Some(candidate)
             }
         }
     }
@@ -508,9 +508,24 @@ priv fn check_zdocs(dir: str) -> CheckItem needs { std.sys.Fs } {
             }
         }
     }
+    match try zpkg.zdocs.check_no_symlink_segments(dir, docs_dir) {
+        .Ok(_) => {}
+        .Err(e) => {
+            return CheckItem {
+                id: "zdocs",
+                name: "Project zdocs/",
+                status: CheckStatus.Fail,
+                detail: e.message(),
+                fix_hint: "Replace symlinked path segments above '$docs_dir' with regular directories",
+            }
+        }
+    }
     let docs_root = std.path.join(dir, docs_dir)
     let has_declared_topics = false
+    let auto_index = true
     if lock_opt is .Some(lock) {
+        let (_, ai) = zpkg.zdocs.resolve_lock_docs_settings(lock)
+        auto_index = ai
         for e in lock.applied {
             if !e.docs_topics.is_empty() {
                 has_declared_topics = true
@@ -599,7 +614,9 @@ priv fn check_zdocs(dir: str) -> CheckItem needs { std.sys.Fs } {
     match try std.sys.Fs.lstat(idx_path) {
         .Err(e) => {
             if e.kind == std.sys.IoKind.NotFound {
-                warns.push("missing $docs_dir/INDEX.md")
+                if auto_index {
+                    warns.push("missing $docs_dir/INDEX.md")
+                }
             } else {
                 return CheckItem {
                     id: "zdocs",
@@ -620,6 +637,15 @@ priv fn check_zdocs(dir: str) -> CheckItem needs { std.sys.Fs } {
                     fix_hint: "Remove the symlink and run 'zpkg docs sync --dir $dir'",
                 }
             }
+            if st.kind != std.sys.FileKind.File {
+                return CheckItem {
+                    id: "zdocs",
+                    name: "Project zdocs/",
+                    status: CheckStatus.Fail,
+                    detail: "'$idx_path' is not a regular file",
+                    fix_hint: "Remove '$idx_path' and run 'zpkg docs sync --dir $dir'",
+                }
+            }
         }
     }
 
@@ -632,11 +658,16 @@ priv fn check_zdocs(dir: str) -> CheckItem needs { std.sys.Fs } {
             fix_hint: "Run 'zpkg docs sync --dir $dir' to regenerate $docs_dir/INDEX.md",
         }
     }
+    let detail = if auto_index {
+        "${topics.len()} topic(s) + INDEX.md healthy in '$docs_root'"
+    } else {
+        "${topics.len()} topic(s) healthy in '$docs_root' (auto_index disabled)"
+    }
     CheckItem {
         id: "zdocs",
         name: "Project zdocs/",
         status: CheckStatus.Ok,
-        detail: "${topics.len()} topic(s) + INDEX.md healthy in '$docs_root'",
+        detail,
         fix_hint: "",
     }
 }
@@ -648,7 +679,6 @@ pub fn run_doctor(
     let checks: Vec<CheckItem> = []
     checks.push(check_tool("git", "Git CLI", "git", ["--version"], true, "Install git and ensure it is on PATH"))
     checks.push(check_tool("sh", "POSIX Shell", "sh", ["-c", "true"], true, "Ensure a POSIX 'sh' binary is available on PATH"))
-    checks.push(check_tool("blood", "Blood Toolchain", "blood", ["--version"], false, "Install Blood if building native Blood stacks"))
 
     let (cfg_opt, home_check) = load_config_readonly(home_opt)
     checks.push(home_check)
@@ -656,8 +686,8 @@ pub fn run_doctor(
         checks.push(check_taps(cfg))
         checks.push(check_cache(cfg))
         checks.push(check_project_lock(cfg, project_dir))
-        checks.push(check_zdocs(project_dir))
     }
+    checks.push(check_zdocs(project_dir))
 
     let ok_count: u64 = 0
     let warn_count: u64 = 0

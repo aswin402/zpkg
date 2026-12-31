@@ -304,3 +304,60 @@ test "find_bin_on_path resolves symlinked executables and skips non-executable f
         }
     }
 }
+
+test "scaffold hardens init-stack escaping/overwrite, executable atomic symlink replacement, default target_dir traversal, dry-run custom_id, and Yes prompt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_scaf_audit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. run_init_stack rejects traversal & control chars, escapes quotes, refuses overwrite
+        assert (try run_init_stack("../evil", zpkg.manifest.StackKind.Project, tmp.join("bad1")?)).is_err()
+        assert (try run_init_stack("bad\nname", zpkg.manifest.StackKind.Project, tmp.join("bad2")?)).is_err()
+
+        let qdir = tmp.join("quoted_stack")?
+        let _ = run_init_stack("my \"quoted\" stack", zpkg.manifest.StackKind.Project, qdir.clone())?
+        let parsed = zpkg.manifest.parse_stack_toml(std.text.from_utf8(std.sys.Fs.read(std.path.join(qdir, "stack.toml"))?)?, "stack.toml")?
+        assert parsed.name == "my \"quoted\" stack"
+        // Second call into existing stack dir must refuse overwrite
+        assert (try run_init_stack("overwrite", zpkg.manifest.StackKind.Project, qdir)).is_err()
+
+        // 2. write_file_bytes with executable=true replaces leaf symlink atomically without clobbering outside target
+        let outside = tmp.join("outside_secret.sh")?
+        write_s(outside.clone(), "ORIGINAL_SECRET\n")?
+        let link_exec = tmp.join("link_exec.sh")?
+        std.sys.Fs.symlink(outside, link_exec)?
+        write_file_bytes(link_exec, std.bytes.of_str("#!/bin/sh\necho new\n").view_of(), true)?
+        assert std.text.from_utf8(std.sys.Fs.read(outside)?)? == "ORIGINAL_SECRET\n"
+        assert std.sys.Fs.lstat(link_exec)?.kind == std.sys.FileKind.File
+
+        // 3. run_new rejects traversal default target_dir derived from project_name and respects custom_id on dry_run
+        let sdir = tmp.join("s_norm")?
+        write_s(std.path.join(sdir, "stack.toml"), """
+name = "s-norm"
+version = "0.1.0"
+[[vars]]
+name = "project_name"
+default = "ok"
+""")?
+        write_s(std.path.join(sdir, "template/a.txt"), "hi\n")?
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+        let bad_vars = std.OrderedMap.new<str, str>()
+        bad_vars.insert("project_name", "../escape_dir")
+        assert (try run_new(.Some(sdir.clone()), .None, ScaffoldOptions { vars: move bad_vars, yes: true }, cfg)).is_err()
+
+        let dry_rep = run_new(
+            .Some(sdir),
+            .Some(tmp.join("dry_out")?),
+            ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), custom_id: .Some("custom-dry-id"), dry_run: true, yes: true },
+            cfg,
+        )?
+        assert dry_rep.stack_id == "custom-dry-id"
+
+        // 4. prompt_confirm_trust accepts mixed-case "Yes"
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("Yes\n")
+            assert prompt_confirm_trust("remote", "echo hi", false, false)
+        }
+    }
+}

@@ -18,29 +18,229 @@ pub struct ValidateReport {
     pub issues: Vec<ValidateIssue>,
 }
 
+priv fn fence_marker(trimmed: str) -> Option<(u8, u64)> {
+    if trimmed.len() < 3u64 {
+        return .None
+    }
+    let ch = trimmed.byte(0)
+    if ch != 96u8 && ch != 126u8 {
+        return .None
+    }
+    let n: u64 = 0
+    while n < trimmed.len() && trimmed.byte(n) == ch {
+        n += 1u64
+    }
+    if n < 3u64 {
+        return .None
+    }
+    .Some((ch, n))
+}
+
+priv fn is_closing_fence(trimmed: str, open_ch: u8, open_len: u64) -> bool {
+    if fence_marker(trimmed) is .Some((ch, n)) {
+        if ch == open_ch && n >= open_len {
+            let rest = trimmed[n..trimmed.len()].trim()
+            return rest.is_empty()
+        }
+    }
+    false
+}
+
+priv fn scan_inline_links_on_line(line: str, mut links: Vec<str>) {
+    let raw = std.bytes.of_str(line)
+    let v = raw.view_of()
+    let len = v.len()
+    let i: u64 = 0
+    while i < len {
+        let b = v[i]
+        // Backslash escape outside code spans
+        if b == 92u8 && i + 1u64 < len {
+            i += 2u64
+            continue
+        }
+        // Inline code span: `N` backticks matched by exact `N` backticks
+        if b == 96u8 {
+            let ticks: u64 = 0
+            while i + ticks < len && v[i + ticks] == 96u8 {
+                ticks += 1u64
+            }
+            let j = i + ticks
+            let closed = false
+            while j < len {
+                if v[j] == 96u8 {
+                    let run: u64 = 0
+                    while j + run < len && v[j + run] == 96u8 {
+                        run += 1u64
+                    }
+                    if run == ticks {
+                        i = j + run
+                        closed = true
+                        break
+                    }
+                    j += run
+                } else {
+                    j += 1u64
+                }
+            }
+            if !closed {
+                i += ticks
+            }
+            continue
+        }
+        // Inline link destination: `](`
+        if b == 93u8 && i + 1u64 < len && v[i + 1u64] == 40u8 {
+            let p = i + 2u64
+            while p < len && (v[p] == 32u8 || v[p] == 9u8) {
+                p += 1u64
+            }
+            if p >= len {
+                break
+            }
+            let dest = ""
+            if v[p] == 60u8 {
+                // Angle-bracketed destination `<...>`
+                p += 1u64
+                let dstart = p
+                let found_gt = false
+                while p < len {
+                    if v[p] == 92u8 && p + 1u64 < len {
+                        p += 2u64
+                        continue
+                    }
+                    if v[p] == 62u8 {
+                        dest = line[dstart..p].trim()
+                        p += 1u64
+                        found_gt = true
+                        break
+                    }
+                    p += 1u64
+                }
+                if found_gt {
+                    // Advance to closing `)` (skipping optional title)
+                    while p < len && v[p] != 41u8 {
+                        if v[p] == 92u8 && p + 1u64 < len {
+                            p += 2u64
+                        } else {
+                            p += 1u64
+                        }
+                    }
+                    if p < len && v[p] == 41u8 {
+                        if !dest.is_empty() {
+                            links.push(dest)
+                        }
+                        i = p + 1u64
+                        continue
+                    }
+                }
+            } else {
+                // Bare destination with balanced nested parentheses
+                let dstart = p
+                let depth: u64 = 0
+                let hit_end = false
+                while p < len {
+                    let c = v[p]
+                    if c == 92u8 && p + 1u64 < len {
+                        p += 2u64
+                        continue
+                    }
+                    if c == 40u8 {
+                        depth += 1u64
+                        p += 1u64
+                        continue
+                    }
+                    if c == 41u8 {
+                        if depth == 0u64 {
+                            dest = line[dstart..p].trim()
+                            hit_end = true
+                            break
+                        }
+                        depth -= 1u64
+                        p += 1u64
+                        continue
+                    }
+                    if c == 32u8 || c == 9u8 {
+                        dest = line[dstart..p].trim()
+                        hit_end = true
+                        break
+                    }
+                    p += 1u64
+                }
+                if hit_end {
+                    // Skip optional title up to matching `)`
+                    let in_quote: u8 = 0u8
+                    while p < len {
+                        let c = v[p]
+                        if c == 92u8 && p + 1u64 < len {
+                            p += 2u64
+                            continue
+                        }
+                        if in_quote != 0u8 {
+                            if c == in_quote {
+                                in_quote = 0u8
+                            }
+                            p += 1u64
+                            continue
+                        }
+                        if c == 34u8 || c == 39u8 {
+                            in_quote = c
+                            p += 1u64
+                            continue
+                        }
+                        if c == 41u8 {
+                            if !dest.is_empty() {
+                                links.push(dest)
+                            }
+                            i = p + 1u64
+                            break
+                        }
+                        p += 1u64
+                    }
+                    if p < len && v[p] == 41u8 {
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
 priv fn extract_md_links(content: str) -> Vec<str> {
     let links: Vec<str> = []
-    let in_code = false
-    for raw_line in content.lines() {
-        let trimmed = raw_line.trim()
-        if trimmed.starts_with("```") {
-            in_code = !in_code
-            continue
-        }
-        if in_code {
-            continue
-        }
-        let pos: u64 = 0
-        while pos < raw_line.len() {
-            let open = raw_line.find_from("](", pos) catch { NotFound { .. } => break }
-            let start = open + 2u64
-            let close = raw_line.find_from(")", start) catch { NotFound { .. } => break }
-            let target = raw_line[start..close].trim()
-            if !target.is_empty() {
-                links.push(target)
+    let lines = content.lines()
+    let line_idx: u64 = 0
+    // Skip optional leading YAML frontmatter (`---` ... `---` or `...`)
+    if !lines.is_empty() && lines[0].trim() == "---" {
+        let j: u64 = 1
+        while j < lines.len() {
+            let t = lines[j].trim()
+            if t == "---" || t == "..." {
+                line_idx = j + 1u64
+                break
             }
-            pos = close + 1u64
+            j += 1u64
         }
+    }
+    let in_code = false
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
+    while line_idx < lines.len() {
+        let raw_line = lines[line_idx]
+        line_idx += 1u64
+        let trimmed = raw_line.trim()
+        if in_code {
+            if is_closing_fence(trimmed, fence_ch, fence_len) {
+                in_code = false
+            }
+            continue
+        }
+        if fence_marker(trimmed) is .Some((ch, n)) {
+            in_code = true
+            fence_ch = ch
+            fence_len = n
+            continue
+        }
+        scan_inline_links_on_line(raw_line, mut links)
     }
     links
 }
@@ -53,24 +253,75 @@ priv fn strip_link_anchor(target: str) -> str {
     no_hash[0..cut_q].trim()
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_rfc3986_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+}
+
+priv fn has_uri_scheme(target: str) -> bool {
+    // RFC 3986: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":" (min 2 chars to avoid Windows drive C:)
+    let raw = std.bytes.of_str(target)
+    let v = raw.view_of()
+    if v.len() < 3u64 || !is_ascii_alpha(v[0]) {
+        return false
+    }
+    let i: u64 = 1
+    while i < v.len() {
+        let b = v[i]
+        if b == 58u8 {
+            return i >= 2u64
+        }
+        if !is_rfc3986_scheme_char(b) {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn is_external_or_anchor_link(target: str) -> bool {
     target.is_empty()
         || target.starts_with("#")
-        || target.starts_with("http://")
-        || target.starts_with("https://")
-        || target.starts_with("mailto:")
-        || target.starts_with("file://")
+        || target.starts_with("//")
+        || has_uri_scheme(target)
 }
 
 priv fn has_h1_heading(content: str) -> bool {
+    let lines = content.lines()
+    let line_idx: u64 = 0
+    if !lines.is_empty() && lines[0].trim() == "---" {
+        let j: u64 = 1
+        while j < lines.len() {
+            let t = lines[j].trim()
+            if t == "---" || t == "..." {
+                line_idx = j + 1u64
+                break
+            }
+            j += 1u64
+        }
+    }
     let in_code = false
-    for line in content.lines() {
-        let t = line.trim()
-        if t.starts_with("```") {
-            in_code = !in_code
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
+    while line_idx < lines.len() {
+        let t = lines[line_idx].trim()
+        line_idx += 1u64
+        if in_code {
+            if is_closing_fence(t, fence_ch, fence_len) {
+                in_code = false
+            }
             continue
         }
-        if !in_code && t.starts_with("# ") && t.len() > 2u64 {
+        if fence_marker(t) is .Some((ch, n)) {
+            in_code = true
+            fence_ch = ch
+            fence_len = n
+            continue
+        }
+        if t.starts_with("# ") && t.len() > 2u64 {
             return true
         }
     }
@@ -193,7 +444,7 @@ priv fn validate_stack_resolved(
             }
             let joined = if doc_parent == "." { target.clone() } else { std.path.join(doc_parent, target) }
             let norm = std.path.normalize(joined)
-            if norm.starts_with("..") || norm.starts_with("/") {
+            if norm == ".." || norm.starts_with("../") || norm.starts_with("/") {
                 issues.push(ValidateIssue {
                     level: "error",
                     path: rel.clone(),
@@ -288,7 +539,7 @@ priv fn validate_catalog_dir(
         }
         let _ = seen_names.insert(entry.name.clone())
 
-        let is_rel = entry.source.starts_with("./") || entry.source.starts_with("../")
+        let is_rel = entry.source == "." || entry.source.starts_with("./") || entry.source.starts_with("../")
         if is_rel {
             let safe_rel = match try zpkg.source_parse.validate_contained_relpath(entry.source, true, "catalog stack '${entry.name}'") {
                 .Ok(r) => r,

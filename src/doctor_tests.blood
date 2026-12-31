@@ -147,9 +147,63 @@ test "doctor detects missing git and sh when PATH is empty" {
             assert c_git.status == CheckStatus.Fail
             let .Some(c_sh) = find_check(rep, "sh") else { assert false; return }
             assert c_sh.status == CheckStatus.Fail
-            let .Some(c_blood) = find_check(rep, "blood") else { assert false; return }
-            assert c_blood.status == CheckStatus.Warn
+            // Must NOT hardcode any language-specific toolchain check like "blood"
+            assert find_check(rep, "blood").is_none()
         }
+    }
+}
+
+test "doctor executes multi-call PATH symlink by argv0, rejects INDEX.md directory, and honors docs_auto_index=false" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_doc_audit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let bin_dir = tmp.join("bin")?
+        let real_dir = tmp.join("real")?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(real_dir)?
+
+        // Multi-call binary checks $0 ends with /git
+        let multicall = std.path.join(real_dir, "busy_multi")
+        zpkg.scaffold.write_file_bytes(
+            multicall,
+            std.bytes.of_str("#!/bin/sh\ncase \"$0\" in\n  */git) echo \"git version 9.9.9\"; exit 0 ;;\n  *) exit 1 ;;\nesac\n").view_of(),
+            true,
+        )?
+        std.sys.Fs.symlink(multicall, std.path.join(bin_dir, "git"))?
+        std.sys.Fs.symlink("/bin/sh", std.path.join(bin_dir, "sh"))?
+
+        let proj_auto_off = tmp.join("proj_auto_off")?
+        let stack_off = tmp.join("stack_off")?
+        wdoc(std.path.join(stack_off, "stack.toml"), """
+name = "off"
+version = "0.1.0"
+[docs]
+dir = "zdocs"
+auto_index = false
+""")?
+        wdoc(std.path.join(stack_off, "template/zdocs/guide.md"), "# Guide\n\nBody.\n")?
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        let _ = zpkg.scaffold.run_new(.Some(stack_off), .Some(proj_auto_off.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        let fake_env = std.sys.EnvMap.from([("PATH", bin_dir)])?
+        provide { std.sys.Env.Fixed(move fake_env) } {
+            let rep = run_doctor(.Some(home.clone()), proj_auto_off)
+            let .Some(c_git) = find_check(rep, "git") else { assert false; return }
+            assert c_git.status == CheckStatus.Ok
+            let .Some(c_zd) = find_check(rep, "zdocs") else { assert false; return }
+            assert c_zd.status == CheckStatus.Ok
+        }
+
+        // Directory named INDEX.md must Fail zdocs check
+        let proj_dir_idx = tmp.join("proj_dir_idx")?
+        wdoc(std.path.join(proj_dir_idx, "zdocs/guide.md"), "# Guide\n")?
+        std.sys.Fs.make_dir_all(std.path.join(proj_dir_idx, "zdocs/INDEX.md"))?
+        let rep_bad = run_doctor(.Some(home), proj_dir_idx)
+        assert !rep_bad.ok
+        let .Some(c_bad) = find_check(rep_bad, "zdocs") else { assert false; return }
+        assert c_bad.status == CheckStatus.Fail
     }
 }
 
