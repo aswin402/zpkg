@@ -1,0 +1,694 @@
+namespace zpkg.zdocs
+
+pub const LOCAL_MARKER: str = "<!-- zpkg:local -->"
+
+@derive(std.Eq, std.Show)
+pub struct DocTopic {
+    pub id: str,
+    pub rel_path: str,
+    pub title: str,
+    pub summary: str,
+    pub tags: Vec<str>,
+    pub bytes: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DocSearchMatch {
+    pub line: u64,
+    pub text: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DocSearchHit {
+    pub topic: DocTopic,
+    pub score: i64,
+    pub matches: Vec<DocSearchMatch>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProjectContextBrief {
+    pub project_name: str,
+    pub has_lock: bool,
+    pub docs_dir: str,
+    pub applied: Vec<(str, str, str)>,
+    pub context: zpkg.manifest.StackContext,
+    pub topics: Vec<DocTopic>,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw.view_of() {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn check_no_symlink_segments(base_dir: str, rel_path: str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let parts = rel_path.split("/")
+    let cur = base_dir.clone()
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        cur = std.path.join(cur, part)
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: cur }
+                }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    return
+                }
+                fail zpkg.error.io_err("stat '$cur'", e)
+            }
+        }
+    }
+}
+
+pub fn resolve_project_docs_dir(
+    project_dir: str,
+) -> (str, Option<zpkg.manifest.ProjectLock>) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let lock_path = std.path.join(project_dir, "zpkg.json")
+    match try std.sys.Fs.lstat(lock_path) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return ("zdocs", .None)
+            }
+            fail zpkg.error.io_err("stat '$lock_path'", e)
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: lock_path }
+            }
+            if st.kind != std.sys.FileKind.File {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: lock_path, msg: "zpkg.json is not a regular file" }
+            }
+        }
+    }
+    let bytes = std.sys.Fs.read(lock_path) catch { e => fail zpkg.error.io_err("read '$lock_path'", e) }
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: lock_path, msg: "zpkg.json is not valid UTF-8" }
+    }
+    let lock = zpkg.manifest.parse_project_lock(text, lock_path)?
+    let docs_dir = "zdocs"
+    for entry in lock.applied {
+        if !entry.docs_dir.is_empty() {
+            docs_dir = entry.docs_dir.clone()
+            break
+        }
+    }
+    (docs_dir, .Some(lock))
+}
+
+priv fn walk_md_files(
+    docs_root: str,
+    rel_prefix: str,
+    mut out: Vec<(str, str, u64)>,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let dir = if rel_prefix.is_empty() { docs_root.clone() } else { std.path.join(docs_root, rel_prefix) }
+    let entries = std.sys.Fs.list(dir) catch { e => fail zpkg.error.io_err("list '$dir'", e) }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        if name == "." || name == ".." {
+            continue
+        }
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let full = std.path.join(docs_root, rel)
+        let st = std.sys.Fs.lstat(full) catch { e => fail zpkg.error.io_err("lstat '$full'", e) }
+        match st.kind {
+            .Symlink => fail zpkg.error.ZpkgError.SymlinkRejected { path: full },
+            .Dir => walk_md_files(docs_root, rel, mut out)?,
+            .File => {
+                if name.ends_with(".md") && rel != "INDEX.md" {
+                    out.push((rel, full, st.len))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn truncate_summary(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    "${s[0..cut]}..."
+}
+
+priv fn extract_heading_and_summary(content: str, fallback_id: str) -> (str, str) {
+    let title = ""
+    let summary = ""
+    let in_code = false
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code || line.is_empty() {
+            continue
+        }
+        if title.is_empty() && line.starts_with("# ") {
+            title = line[2..line.len()].trim()
+            continue
+        }
+        if summary.is_empty()
+            && !line.starts_with("#")
+            && !line.starts_with("<!--")
+            && !line.starts_with("---")
+            && !line.starts_with("|")
+        {
+            let clean = if line.starts_with("> ") { line[2..line.len()].trim() } else { line }
+            if !clean.is_empty() {
+                summary = truncate_summary(clean, 140u64)
+            }
+        }
+        if !title.is_empty() && !summary.is_empty() {
+            break
+        }
+    }
+    if title.is_empty() {
+        title = fallback_id.clone()
+    }
+    (title, summary)
+}
+
+priv fn strip_md_suffix(rel_path: str) -> str {
+    if rel_path.ends_with(".md") && rel_path.len() > 3u64 {
+        rel_path[0..rel_path.len() - 3u64].clone()
+    } else {
+        rel_path.clone()
+    }
+}
+
+priv fn fold_lock_topics(lock_opt: Option<zpkg.manifest.ProjectLock>) -> Vec<zpkg.manifest.DocTopicDef> {
+    let out: Vec<zpkg.manifest.DocTopicDef> = []
+    if lock_opt is .Some(lock) {
+        for entry in lock.applied {
+            out = zpkg.manifest.merge_doc_topics(out, entry.docs_topics)
+        }
+    }
+    out
+}
+
+priv fn fold_lock_context(lock_opt: Option<zpkg.manifest.ProjectLock>) -> zpkg.manifest.StackContext {
+    let out = zpkg.manifest.StackContext.empty()
+    if lock_opt is .Some(lock) {
+        for entry in lock.applied {
+            out = zpkg.manifest.merge_stack_context(out, entry.context)
+        }
+    }
+    out
+}
+
+priv fn find_topic_def(defs: Vec<zpkg.manifest.DocTopicDef>, rel_path: str) -> Option<zpkg.manifest.DocTopicDef> {
+    for d in defs {
+        if d.path == rel_path {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn topic_has_tag(tags: Vec<str>, wanted: str) -> bool {
+    let w = ascii_lower(wanted.trim())
+    for t in tags {
+        if ascii_lower(t.trim()) == w {
+            return true
+        }
+    }
+    false
+}
+
+pub fn list_docs(
+    project_dir: str,
+    tag_filter: Option<str>,
+) -> (str, Vec<DocTopic>) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let (docs_dir, lock_opt) = resolve_project_docs_dir(project_dir)?
+    check_no_symlink_segments(project_dir, docs_dir)?
+    let docs_root = std.path.join(project_dir, docs_dir)
+    match try std.sys.Fs.lstat(docs_root) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return (docs_dir, [])
+            }
+            fail zpkg.error.io_err("stat '$docs_root'", e)
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: docs_root }
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: docs_root, msg: "docs directory '$docs_dir' is not a directory" }
+            }
+        }
+    }
+
+    let raw_files: Vec<(str, str, u64)> = []
+    walk_md_files(docs_root, "", mut raw_files)?
+    let defs = fold_lock_topics(lock_opt)
+    let topics: Vec<DocTopic> = []
+
+    for (rel, full, size) in raw_files {
+        let bytes = std.sys.Fs.read(full) catch { e => fail zpkg.error.io_err("read '$full'", e) }
+        let content = std.text.from_utf8(bytes) catch {
+            std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: full.clone(), msg: "doc file is not valid UTF-8" }
+        }
+        let id = strip_md_suffix(rel)
+        let (h_title, h_summary) = extract_heading_and_summary(content, id)
+        let title = h_title
+        let summary = h_summary
+        let tags: Vec<str> = []
+        if find_topic_def(defs, rel) is .Some(d) {
+            if !d.title.is_empty() {
+                title = d.title.clone()
+            }
+            if !d.summary.is_empty() {
+                summary = d.summary.clone()
+            }
+            tags = d.tags.clone()
+        }
+        if tag_filter is .Some(tf) {
+            if !tf.trim().is_empty() && !topic_has_tag(tags, tf) {
+                continue
+            }
+        }
+        topics.push(DocTopic { id, rel_path: rel.clone(), title, summary, tags, bytes: size })
+    }
+    (docs_dir, topics)
+}
+
+priv fn topic_basename(id: str) -> str {
+    let parts = id.split("/")
+    if parts.is_empty() {
+        return id.clone()
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+pub fn read_doc(
+    project_dir: str,
+    query_topic: str,
+) -> (DocTopic, str) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let raw_q = query_topic.trim()
+    if raw_q.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "doc topic cannot be empty" }
+    }
+    let clean_q = zpkg.source_parse.validate_contained_relpath(raw_q, false, "doc topic")?
+    let stripped_q = strip_md_suffix(clean_q)
+    let (docs_dir, topics) = list_docs(project_dir, .None)?
+
+    let exact_hit: Option<DocTopic> = .None
+    let stem_hits: Vec<DocTopic> = []
+    for t in topics {
+        if t.id == clean_q || t.rel_path == clean_q || t.id == stripped_q {
+            exact_hit = .Some(t.clone())
+            break
+        }
+        if topic_basename(t.id) == stripped_q {
+            stem_hits.push(t.clone())
+        }
+    }
+
+    let chosen = if exact_hit is .Some(t) {
+        t
+    } else if stem_hits.len() == 1u64 {
+        stem_hits[0].clone()
+    } else if stem_hits.len() > 1u64 {
+        let names: Vec<str> = []
+        for s in stem_hits {
+            names.push(s.id.clone())
+        }
+        fail zpkg.error.ZpkgError.InvalidSource {
+            msg: "ambiguous doc topic '$query_topic'; candidates: ${std.text.join(names, ", ")}",
+        }
+    } else {
+        fail zpkg.error.ZpkgError.InvalidSource {
+            msg: "doc topic '$query_topic' not found in '$docs_dir'",
+        }
+    }
+
+    let full = std.path.join(std.path.join(project_dir, docs_dir), chosen.rel_path)
+    let st = std.sys.Fs.lstat(full) catch { e => fail zpkg.error.io_err("lstat '$full'", e) }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail zpkg.error.ZpkgError.SymlinkRejected { path: full }
+    }
+    let bytes = std.sys.Fs.read(full) catch { e => fail zpkg.error.io_err("read '$full'", e) }
+    let content = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: full, msg: "doc file is not valid UTF-8" }
+    }
+    (chosen, content)
+}
+
+pub fn search_docs(
+    project_dir: str,
+    query: str,
+) -> (str, Vec<DocSearchHit>) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let (docs_dir, topics) = list_docs(project_dir, .None)?
+    let q = query.trim()
+    if q.is_empty() {
+        let all: Vec<DocSearchHit> = []
+        for t in topics {
+            all.push(DocSearchHit { topic: t.clone(), score: 0i64, matches: [] })
+        }
+        return (docs_dir, all)
+    }
+
+    // Score metadata via fuzzy matcher
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let meta_lines: Vec<str> = []
+    for t in topics {
+        let tags_s = std.text.join(t.tags, " ")
+        meta_lines.push("${t.id} ${t.title} ${t.summary} $tags_s")
+    }
+    let ranked = matcher.rank_lines(q, meta_lines.view_of(), meta_lines.len(), .Fuzzy)
+    let meta_scores = Map.new<u64, i64>()
+    for r in ranked {
+        meta_scores.insert(r.index, r.score)
+    }
+
+    let q_low = ascii_lower(q)
+    let hits: Vec<DocSearchHit> = []
+    for i in 0..topics.len() {
+        let t = topics[i].clone()
+        let full = std.path.join(std.path.join(project_dir, docs_dir), t.rel_path)
+        let bytes = std.sys.Fs.read(full) catch { e => fail zpkg.error.io_err("read '$full'", e) }
+        let content = std.text.from_utf8(bytes) catch { std.Malformed { .. } => "" }
+
+        let line_matches: Vec<DocSearchMatch> = []
+        let line_no = 0u64
+        for raw_line in content.lines() {
+            line_no += 1u64
+            if ascii_lower(raw_line).contains(q_low) {
+                if line_matches.len() < 5u64 {
+                    line_matches.push(DocSearchMatch { line: line_no, text: truncate_summary(raw_line.trim(), 160u64) })
+                }
+            }
+        }
+        let m_score_opt = meta_scores.lookup(i)
+        if m_score_opt is .Some(ms) {
+            let boost = (line_matches.len() * 10u64).to_i64()
+            hits.push(DocSearchHit { topic: t, score: ms + boost, matches: line_matches })
+        } else if !line_matches.is_empty() {
+            let score = (line_matches.len() * 10u64).to_i64()
+            hits.push(DocSearchHit { topic: t, score, matches: line_matches })
+        }
+    }
+
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.topic.id < b.topic.id {
+            Ordering.Less
+        } else if a.topic.id > b.topic.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    (docs_dir, hits)
+}
+
+pub fn build_context_brief(
+    project_dir: str,
+) -> ProjectContextBrief needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let (docs_dir, lock_opt) = resolve_project_docs_dir(project_dir)?
+    let (_, topics) = list_docs(project_dir, .None)?
+    let context = fold_lock_context(lock_opt)
+    let applied: Vec<(str, str, str)> = []
+    let project_name = ""
+    let has_lock = false
+    if lock_opt is .Some(lock) {
+        has_lock = true
+        project_name = lock.project_name.clone()
+        for e in lock.applied {
+            applied.push((e.id.clone(), e.stack_version.clone(), zpkg.manifest.stack_kind_str(e.kind)))
+        }
+    } else {
+        project_name = std.path.file_name(std.path.normalize(project_dir)) catch { NotFound { .. } => "project" }
+    }
+    ProjectContextBrief {
+        project_name,
+        has_lock,
+        docs_dir,
+        applied,
+        context,
+        topics,
+    }
+}
+
+priv fn escape_md_cell(s: str) -> str {
+    s.replace("|", "\\|").replace("\n", " ").replace("\r", "")
+}
+
+pub fn render_docs_index_markdown(
+    brief: ProjectContextBrief,
+    local_section: Option<str>,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!-- Auto-generated by zpkg docs sync. Edit below <!-- zpkg:local --> to preserve project notes. -->\n")
+    b.push_str("# ${brief.project_name} — Project Knowledge Index (`${brief.docs_dir}`)\n\n")
+    if !brief.context.summary.trim().is_empty() {
+        b.push_str("> ${brief.context.summary}\n\n")
+    }
+    if !brief.applied.is_empty() {
+        b.push_str("## Applied Stacks & Layers\n\n")
+        for (id, ver, kind) in brief.applied {
+            b.push_str("- `$id` (`v$ver`, $kind)\n")
+        }
+        b.push_str("\n")
+    }
+    if !brief.context.paths.is_empty() {
+        b.push_str("## Key Paths\n\n")
+        b.push_str("| Role | Path |\n| :--- | :--- |\n")
+        brief.context.paths.for_each { k, v =>
+            b.push_str("| `${escape_md_cell(k)}` | `${escape_md_cell(v)}` |\n")
+        }
+        b.push_str("\n")
+    }
+    if !brief.context.commands.is_empty() {
+        b.push_str("## Commands\n\n")
+        b.push_str("| Task | Command |\n| :--- | :--- |\n")
+        brief.context.commands.for_each { k, v =>
+            b.push_str("| `${escape_md_cell(k)}` | `${escape_md_cell(v)}` |\n")
+        }
+        b.push_str("\n")
+    }
+    if !brief.context.packages.is_empty() {
+        b.push_str("## Approved Packages\n\n")
+        b.push_str("| Package | Purpose |\n| :--- | :--- |\n")
+        brief.context.packages.for_each { k, v =>
+            b.push_str("| `${escape_md_cell(k)}` | ${escape_md_cell(v)} |\n")
+        }
+        b.push_str("\n")
+    }
+    if !brief.context.notes.is_empty() {
+        b.push_str("## Project Invariants\n\n")
+        for n in brief.context.notes {
+            b.push_str("- $n\n")
+        }
+        b.push_str("\n")
+    }
+    b.push_str("## Topics\n\n")
+    if brief.topics.is_empty() {
+        b.push_str("_No topic files found in `${brief.docs_dir}/` yet._\n\n")
+    } else {
+        b.push_str("| Topic | Title | Summary | Tags |\n| :--- | :--- | :--- | :--- |\n")
+        for t in brief.topics {
+            let tags_s = if t.tags.is_empty() { "-" } else { std.text.join(t.tags, ", ") }
+            let sum_s = if t.summary.is_empty() { "-" } else { escape_md_cell(t.summary) }
+            b.push_str("| [`${t.id}`](./${t.rel_path}) | ${escape_md_cell(t.title)} | $sum_s | ${escape_md_cell(tags_s)} |\n")
+        }
+        b.push_str("\n")
+    }
+    b.push_str("## Quick Lookup\n\n")
+    b.push_str("- `zpkg context` — print merged stack paths, commands, packages, and topics\n")
+    b.push_str("- `zpkg docs show <topic>` — read a topic on demand\n")
+    b.push_str("- `zpkg docs search <query>` — fuzzy-search topics and content\n\n")
+
+    if local_section is .Some(sec) {
+        b.push_str(sec)
+        if !sec.ends_with("\n") {
+            b.push_str("\n")
+        }
+    } else {
+        b.push_str("$LOCAL_MARKER\n")
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn extract_local_section(existing: str) -> Option<str> {
+    let pos = existing.find(LOCAL_MARKER) catch { NotFound { .. } => return .None }
+    .Some(existing[pos..existing.len()].clone())
+}
+
+pub fn sync_docs_index(project_dir: str) -> str needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let brief = build_context_brief(project_dir)?
+    check_no_symlink_segments(project_dir, brief.docs_dir)?
+    let docs_root = std.path.join(project_dir, brief.docs_dir)
+    let idx_path = std.path.join(docs_root, "INDEX.md")
+
+    let local_sec: Option<str> = match try std.sys.Fs.lstat(idx_path) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail zpkg.error.io_err("lstat '$idx_path'", e)
+            }
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: idx_path }
+            }
+            if st.kind != std.sys.FileKind.File {
+                fail zpkg.error.ZpkgError.InvalidManifest { path: idx_path, msg: "INDEX.md is not a regular file" }
+            }
+            let bytes = std.sys.Fs.read(idx_path) catch { e => fail zpkg.error.io_err("read '$idx_path'", e) }
+            let existing = std.text.from_utf8(bytes) catch { std.Malformed { .. } => "" }
+            extract_local_section(existing)
+        }
+    }
+
+    let rendered = render_docs_index_markdown(brief, local_sec)
+    zpkg.scaffold.write_file_bytes(idx_path, std.bytes.of_str(rendered).view_of(), false)?
+    "${brief.docs_dir}/INDEX.md"
+}
+
+pub fn maybe_sync_docs_after_write(
+    project_dir: str,
+    docs_dir: str,
+    auto_index: bool,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    if !auto_index {
+        return
+    }
+    check_no_symlink_segments(project_dir, docs_dir)?
+    let docs_root = std.path.join(project_dir, docs_dir)
+    match try std.sys.Fs.lstat(docs_root) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                let _ = sync_docs_index(project_dir)?
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn write_str_map(mut w: std.json.Writer, m: std.OrderedMap<str, str>) {
+    w.object { mut w =>
+        m.for_each { k, v => w.field_str(k, v) }
+    }
+}
+
+pub fn encode_doc_topic_json(mut w: std.json.Writer, t: DocTopic) {
+    w.object { mut w =>
+        w.field_str("id", t.id)
+        w.field_str("rel_path", t.rel_path)
+        w.field_str("title", t.title)
+        w.field_str("summary", t.summary)
+        w.field_u64("bytes", t.bytes)
+        w.field_array("tags") { mut w =>
+            for tg in t.tags {
+                w.str(tg)
+            }
+        }
+    }
+}
+
+pub fn encode_context_brief_json(brief: ProjectContextBrief) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_bool("ok", true)
+        w.field_str("project_name", brief.project_name)
+        w.field_bool("has_lock", brief.has_lock)
+        w.field_str("docs_dir", brief.docs_dir)
+        w.field_array("applied") { mut w =>
+            for (id, ver, kind) in brief.applied {
+                w.object { mut w =>
+                    w.field_str("id", id)
+                    w.field_str("version", ver)
+                    w.field_str("kind", kind)
+                }
+            }
+        }
+        w.field_object("context") { mut w =>
+            w.field_str("summary", brief.context.summary)
+            w.key("paths")
+            write_str_map(mut w, brief.context.paths)
+            w.key("commands")
+            write_str_map(mut w, brief.context.commands)
+            w.key("packages")
+            write_str_map(mut w, brief.context.packages)
+            w.field_array("notes") { mut w =>
+                for n in brief.context.notes {
+                    w.str(n)
+                }
+            }
+        }
+        w.field_array("topics") { mut w =>
+            for t in brief.topics {
+                encode_doc_topic_json(mut w, t)
+            }
+        }
+    }
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
+
+pub fn render_context_brief_human(brief: ProjectContextBrief) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Project: ${brief.project_name}\n")
+    if !brief.context.summary.trim().is_empty() {
+        b.push_str("Summary: ${brief.context.summary}\n")
+    }
+    if !brief.applied.is_empty() {
+        let parts: Vec<str> = []
+        for (id, ver, kind) in brief.applied {
+            parts.push("$id@$ver ($kind)")
+        }
+        b.push_str("Applied: ${std.text.join(parts, ", ")}\n")
+    }
+    if !brief.context.paths.is_empty() {
+        b.push_str("\nPaths:\n")
+        brief.context.paths.for_each { k, v => b.push_str("  $k: $v\n") }
+    }
+    if !brief.context.commands.is_empty() {
+        b.push_str("\nCommands:\n")
+        brief.context.commands.for_each { k, v => b.push_str("  $k: $v\n") }
+    }
+    if !brief.context.packages.is_empty() {
+        b.push_str("\nPackages:\n")
+        brief.context.packages.for_each { k, v => b.push_str("  $k: $v\n") }
+    }
+    if !brief.context.notes.is_empty() {
+        b.push_str("\nNotes:\n")
+        for n in brief.context.notes {
+            b.push_str("  - $n\n")
+        }
+    }
+    if !brief.topics.is_empty() {
+        b.push_str("\nDocs (${brief.docs_dir}/):\n")
+        for t in brief.topics {
+            if t.summary.is_empty() {
+                b.push_str("  - ${t.id}: ${t.title}\n")
+            } else {
+                b.push_str("  - ${t.id}: ${t.title} — ${t.summary}\n")
+            }
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}

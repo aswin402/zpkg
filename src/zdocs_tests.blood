@@ -1,0 +1,182 @@
+namespace zpkg.zdocs
+
+priv fn wzd(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(p) {
+        std.sys.Fs.make_dir_all(p)?
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+test "zdocs list, read, and fuzzy search discover topics with heading fallback and reject symlinks and traversal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_zdocs_basic_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let proj = tmp.join("proj")?
+        wzd(std.path.join(proj, "zdocs/architecture.md"), "# System Architecture\n\nModular boundaries and data flow.\n\n## Layers\nUse pure modules.\n")?
+        wzd(std.path.join(proj, "zdocs/packages/drizzle.md"), "# Drizzle ORM Guide\n\nWrite typed SQL queries cleanly.\n\nNever use raw string interpolation.\n")?
+        wzd(std.path.join(proj, "zdocs/INDEX.md"), "# Old Index\n")?
+
+        let (ddir, topics) = list_docs(proj, .None)?
+        assert ddir == "zdocs"
+        assert topics.len() == 2
+        assert topics[0].id == "architecture"
+        assert topics[0].title == "System Architecture"
+        assert topics[0].summary.contains("Modular boundaries")
+        assert topics[1].id == "packages/drizzle"
+        assert topics[1].title == "Drizzle ORM Guide"
+
+        // Read by exact id and by unique stem
+        let (t1, c1) = read_doc(proj, "architecture")?
+        assert t1.id == "architecture"
+        assert c1.contains("Use pure modules.")
+        let (t2, c2) = read_doc(proj, "drizzle")?
+        assert t2.id == "packages/drizzle"
+        assert c2.contains("typed SQL")
+
+        // Fuzzy search finds body matches with 1-based line numbers
+        let (_, hits) = search_docs(proj, "interpolation")?
+        assert !hits.is_empty()
+        assert hits[0].topic.id == "packages/drizzle"
+        assert !hits[0].matches.is_empty()
+        assert hits[0].matches[0].line == 5u64
+
+        // Path traversal rejected
+        assert (try read_doc(proj, "../secret")).is_err()
+        assert (try read_doc(proj, "/etc/passwd")).is_err()
+
+        // Symlinked doc inside zdocs/ must be rejected
+        let secret = tmp.join("secret.md")?
+        wzd(secret.clone(), "# Secret\n")?
+        std.sys.Fs.symlink(secret, std.path.join(proj, "zdocs/leak.md"))?
+        assert (try list_docs(proj, .None)).is_err()
+    }
+}
+
+test "zdocs sync generates compact INDEX.md, composes multi-layer context, preserves zpkg:local notes, and causes zero diff drift" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_zdocs_sync_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let base_stack = tmp.join("base-stack")?
+        wzd(std.path.join(base_stack, "stack.toml"), """
+name = "base-stack"
+version = "0.1.0"
+kind = "project"
+[[vars]]
+name = "project_name"
+default = "atlas"
+[docs]
+dir = "zdocs"
+auto_index = true
+[[docs.topics]]
+path = "architecture.md"
+title = "Atlas Architecture"
+summary = "Core folder layout"
+tags = ["arch"]
+[context]
+summary = "Core {{ project_name }} service"
+paths = { entry = "src/main.blood" }
+commands = { test = "blood test" }
+packages = { toml = "Manifest parsing" }
+notes = ["Keep zero hardcoded templates"]
+""")?
+        wzd(std.path.join(base_stack, "template/README.md"), "# {{ project_name }}\n")?
+        wzd(std.path.join(base_stack, "template/zdocs/architecture.md"), "# Architecture\n\nClean layout.\n")?
+
+        let db_brick = tmp.join("db-brick")?
+        wzd(std.path.join(db_brick, "stack.toml"), """
+name = "db-brick"
+version = "0.2.0"
+kind = "layer"
+[[docs.topics]]
+path = "packages/sql.md"
+title = "SQL Layer"
+summary = "Parameterized queries only"
+tags = ["db", "sql"]
+[context]
+paths = { migrations = "db/migrations" }
+commands = { migrate = "db migrate" }
+packages = { bsqlite = "Embedded SQLite" }
+notes = ["Always parameterize SQL"]
+""")?
+        wzd(std.path.join(db_brick, "template/zdocs/packages/sql.md"), "# SQL Layer\n\nUse bound params.\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+        let proj = tmp.join("atlas-proj")?
+
+        // Scaffold base stack -> auto-generates zdocs/INDEX.md
+        let _ = zpkg.scaffold.run_new(.Some(base_stack), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let idx_path = std.path.join(proj, "zdocs/INDEX.md")
+        assert std.sys.Fs.exists(idx_path)?
+        let idx1 = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        assert idx1.contains("Atlas Architecture")
+        assert idx1.contains("blood test")
+        assert idx1.contains("<!-- zpkg:local -->")
+
+        // Append team-local notes below <!-- zpkg:local -->
+        let with_local = "${idx1}\n## Team Notes\nNever drop production tables.\n"
+        wzd(idx_path.clone(), with_local)?
+
+        // Apply second brick -> INDEX.md refreshes with BOTH entries AND preserves local notes!
+        let _ = zpkg.scaffold.run_apply(db_brick, proj.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let idx2 = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        assert idx2.contains("Atlas Architecture")
+        assert idx2.contains("SQL Layer")
+        assert idx2.contains("db migrate")
+        assert idx2.contains("bsqlite")
+        assert idx2.contains("Never drop production tables.")
+
+        // zpkg diff must report zero spurious drift caused by regenerated zdocs/INDEX.md
+        let drifts = zpkg.drift.run_diff(proj.clone(), .None, zpkg.drift.UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        for ed in drifts {
+            assert ed.files.is_empty()
+        }
+
+        // Tag filter returns only matching topics
+        let (_, db_topics) = list_docs(proj, .Some("db"))?
+        assert db_topics.len() == 1
+        assert db_topics[0].id == "packages/sql"
+    }
+}
+
+test "zpkg context merges paths, commands, packages, notes across applied stacks and layers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_ctx_brief_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let stack = tmp.join("s")?
+        wzd(std.path.join(stack, "stack.toml"), """
+name = "s"
+version = "0.1.0"
+[context]
+summary = "Compact service"
+paths = { src = "src/" }
+commands = { check = "blood check" }
+packages = { fuzzy = "Fuzzy search" }
+notes = ["Stay offline-testable"]
+""")?
+        wzd(std.path.join(stack, "template/zdocs/conventions.md"), "# Conventions\n\nWrite pure functions.\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+        let proj = tmp.join("p")?
+        let _ = zpkg.scaffold.run_new(.Some(stack), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        let brief = build_context_brief(proj)?
+        assert brief.has_lock == true
+        assert brief.applied.len() == 1
+        assert brief.context.summary == "Compact service"
+        assert brief.context.paths.get("src")? == "src/"
+        assert brief.context.commands.get("check")? == "blood check"
+        assert brief.context.packages.get("fuzzy")? == "Fuzzy search"
+        assert brief.topics.len() == 1
+        assert brief.topics[0].id == "conventions"
+
+        let j = std.json.Value.parse(encode_context_brief_json(brief))?
+        assert j.encode().contains("Compact service")
+        let human = render_context_brief_human(brief)
+        assert human.contains("Compact service")
+        assert human.contains("blood check")
+        assert human.contains("conventions")
+    }
+}

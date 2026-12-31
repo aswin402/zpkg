@@ -644,11 +644,16 @@ pub fn run_new(
                 answers: composed.root_answers.clone(),
                 layers: composed.layers.clone(),
                 files: move tracked_files,
+                docs_dir: composed.docs_dir.clone(),
+                docs_auto_index: composed.docs_auto_index,
+                context: composed.context.clone(),
+                docs_topics: composed.docs_topics.clone(),
             },
         ],
     }
     let lock_json = zpkg.manifest.encode_project_lock(lock)
     write_file_bytes(std.path.join(target_dir, "zpkg.json"), std.bytes.of_str(lock_json).view_of(), false)?
+    zpkg.zdocs.maybe_sync_docs_after_write(target_dir, composed.docs_dir, composed.docs_auto_index)?
 
     execute_installs(composed.installs, target_dir, opts, mut cmd_actions, mut warnings)?
     execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, live_hook_opts, mut cmd_actions, mut warnings)?
@@ -873,9 +878,25 @@ pub fn run_apply(
         answers: composed.root_answers.clone(),
         layers: composed.layers.clone(),
         files: move tracked_files,
+        docs_dir: composed.docs_dir.clone(),
+        docs_auto_index: composed.docs_auto_index,
+        context: composed.context.clone(),
+        docs_topics: composed.docs_topics.clone(),
     })
+    let eff_docs_dir = if !lock.applied.is_empty() && !lock.applied[0].docs_dir.is_empty() {
+        lock.applied[0].docs_dir.clone()
+    } else {
+        composed.docs_dir.clone()
+    }
+    let eff_auto_index = false
+    for ae in lock.applied {
+        if ae.docs_auto_index {
+            eff_auto_index = true
+        }
+    }
     let lock_json = zpkg.manifest.encode_project_lock(lock)
     write_file_bytes(lock_path, std.bytes.of_str(lock_json).view_of(), false)?
+    zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?
 
     execute_installs(composed.installs, project_dir, opts, mut cmd_actions, mut warnings)?
     execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, live_hook_opts, mut cmd_actions, mut warnings)?

@@ -902,6 +902,10 @@ priv fn plan_and_optionally_apply_entry(
                 answers: target_composed.root_answers.clone(),
                 layers: target_composed.layers.clone(),
                 files: move new_tracked,
+                docs_dir: target_composed.docs_dir.clone(),
+                docs_auto_index: target_composed.docs_auto_index,
+                context: target_composed.context.clone(),
+                docs_topics: target_composed.docs_topics.clone(),
             }
         }
     }
@@ -967,6 +971,18 @@ pub fn run_update(
             }
             let step_encoded = zpkg.manifest.encode_project_lock(step_lock)
             zpkg.scaffold.write_file_bytes(lock_path, std.bytes.of_str(step_encoded).view_of(), false)?
+            let eff_docs_dir = if !updated_applied.is_empty() && !updated_applied[0].docs_dir.is_empty() {
+                updated_applied[0].docs_dir.clone()
+            } else {
+                "zdocs"
+            }
+            let eff_auto_index = false
+            for ae in updated_applied {
+                if ae.docs_auto_index {
+                    eff_auto_index = true
+                }
+            }
+            zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?
         }
 
         // Post-update hooks (skipped when unresolved conflicts exist unless --force)
