@@ -460,6 +460,175 @@ priv fn check_project_lock(cfg: zpkg.config.GlobalConfig, project_dir: str) -> C
     }
 }
 
+priv fn check_zdocs(dir: str) -> CheckItem needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(dir) {
+        .Err(_) => {
+            return CheckItem {
+                id: "zdocs",
+                name: "Project zdocs/",
+                status: CheckStatus.Ok,
+                detail: "skipped (project directory '$dir' unavailable)",
+                fix_hint: "",
+            }
+        }
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                return CheckItem {
+                    id: "zdocs",
+                    name: "Project zdocs/",
+                    status: CheckStatus.Ok,
+                    detail: "skipped ('$dir' is not a directory)",
+                    fix_hint: "",
+                }
+            }
+        }
+    }
+
+    let (docs_dir, lock_opt) = match try zpkg.zdocs.resolve_project_docs_dir(dir) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            return CheckItem {
+                id: "zdocs",
+                name: "Project zdocs/",
+                status: CheckStatus.Fail,
+                detail: e.message(),
+                fix_hint: "Fix zpkg.json before checking zdocs/",
+            }
+        }
+    }
+    let docs_root = std.path.join(dir, docs_dir)
+    let has_declared_topics = false
+    if lock_opt is .Some(lock) {
+        for e in lock.applied {
+            if !e.docs_topics.is_empty() {
+                has_declared_topics = true
+            }
+        }
+    }
+
+    match try std.sys.Fs.lstat(docs_root) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                if has_declared_topics {
+                    return CheckItem {
+                        id: "zdocs",
+                        name: "Project zdocs/",
+                        status: CheckStatus.Warn,
+                        detail: "zpkg.json declares docs topics, but '$docs_root' does not exist",
+                        fix_hint: "Run 'zpkg update --dir $dir' or 'zpkg docs sync --dir $dir'",
+                    }
+                }
+                return CheckItem {
+                    id: "zdocs",
+                    name: "Project zdocs/",
+                    status: CheckStatus.Ok,
+                    detail: "no $docs_dir/ in '$dir'",
+                    fix_hint: "",
+                }
+            }
+            return CheckItem {
+                id: "zdocs",
+                name: "Project zdocs/",
+                status: CheckStatus.Fail,
+                detail: "cannot inspect '$docs_root': $e",
+                fix_hint: "Check permissions on '$docs_root'",
+            }
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return CheckItem {
+                    id: "zdocs",
+                    name: "Project zdocs/",
+                    status: CheckStatus.Fail,
+                    detail: "'$docs_root' is a symlink (rejected for safety)",
+                    fix_hint: "Replace '$docs_root' with a regular directory",
+                }
+            }
+            if st.kind != std.sys.FileKind.Dir {
+                return CheckItem {
+                    id: "zdocs",
+                    name: "Project zdocs/",
+                    status: CheckStatus.Fail,
+                    detail: "'$docs_root' is not a directory",
+                    fix_hint: "Remove or rename '$docs_root' so zdocs can be a directory",
+                }
+            }
+        }
+    }
+
+    let (_, topics) = match try zpkg.zdocs.list_docs(dir, .None) {
+        .Ok(res) => res,
+        .Err(e) => {
+            return CheckItem {
+                id: "zdocs",
+                name: "Project zdocs/",
+                status: CheckStatus.Fail,
+                detail: e.message(),
+                fix_hint: "Remove symlinks or fix invalid UTF-8 files under '$docs_root'",
+            }
+        }
+    }
+
+    let warns: Vec<str> = []
+    let present = Set.new<str>()
+    for t in topics {
+        let _ = present.insert(t.rel_path.clone())
+    }
+    if lock_opt is .Some(lock) {
+        for e in lock.applied {
+            for dt in e.docs_topics {
+                if !present.contains(dt.path) {
+                    warns.push("missing declared topic '$docs_dir/${dt.path}'")
+                }
+            }
+        }
+    }
+    let idx_path = std.path.join(docs_root, "INDEX.md")
+    match try std.sys.Fs.lstat(idx_path) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                warns.push("missing $docs_dir/INDEX.md")
+            } else {
+                return CheckItem {
+                    id: "zdocs",
+                    name: "Project zdocs/",
+                    status: CheckStatus.Fail,
+                    detail: "cannot inspect '$idx_path': $e",
+                    fix_hint: "Check permissions on '$idx_path'",
+                }
+            }
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return CheckItem {
+                    id: "zdocs",
+                    name: "Project zdocs/",
+                    status: CheckStatus.Fail,
+                    detail: "'$idx_path' is a symlink (rejected for safety)",
+                    fix_hint: "Remove the symlink and run 'zpkg docs sync --dir $dir'",
+                }
+            }
+        }
+    }
+
+    if !warns.is_empty() {
+        return CheckItem {
+            id: "zdocs",
+            name: "Project zdocs/",
+            status: CheckStatus.Warn,
+            detail: std.text.join(warns, "; "),
+            fix_hint: "Run 'zpkg docs sync --dir $dir' to regenerate $docs_dir/INDEX.md",
+        }
+    }
+    CheckItem {
+        id: "zdocs",
+        name: "Project zdocs/",
+        status: CheckStatus.Ok,
+        detail: "${topics.len()} topic(s) + INDEX.md healthy in '$docs_root'",
+        fix_hint: "",
+    }
+}
+
 pub fn run_doctor(
     home_opt: Option<str>,
     project_dir: str,
@@ -475,6 +644,7 @@ pub fn run_doctor(
         checks.push(check_taps(cfg))
         checks.push(check_cache(cfg))
         checks.push(check_project_lock(cfg, project_dir))
+        checks.push(check_zdocs(project_dir))
     }
 
     let ok_count: u64 = 0

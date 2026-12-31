@@ -197,3 +197,34 @@ test "doctor fails on nonexistent project dir, file-as-home, corrupt config.toml
         }
     }
 }
+
+test "doctor checks project zdocs health, warns on missing INDEX.md or topic, and fails on symlinked zdocs file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_doc_zdocs_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let proj = tmp.join("proj")?
+        wdoc(std.path.join(proj, "zdocs/architecture.md"), "# Arch\n\nDetails.\n")?
+
+        // Missing INDEX.md warns
+        let r1 = run_doctor(.Some(home.clone()), proj)
+        let .Some(z1) = find_check(r1, "zdocs") else { assert false; return }
+        assert z1.status == CheckStatus.Warn
+        assert z1.fix_hint.contains("zpkg docs sync")
+
+        // After sync_docs_index -> Ok
+        let _ = zpkg.zdocs.sync_docs_index(proj)?
+        let r2 = run_doctor(.Some(home.clone()), proj)
+        let .Some(z2) = find_check(r2, "zdocs") else { assert false; return }
+        assert z2.status == CheckStatus.Ok
+
+        // Symlinked file inside zdocs -> Fail
+        let secret = tmp.join("secret.md")?
+        wdoc(secret.clone(), "# Secret\n")?
+        std.sys.Fs.symlink(secret, std.path.join(proj, "zdocs/evil.md"))?
+        let r3 = run_doctor(.Some(home), proj)
+        assert !r3.ok
+        let .Some(z3) = find_check(r3, "zdocs") else { assert false; return }
+        assert z3.status == CheckStatus.Fail
+    }
+}

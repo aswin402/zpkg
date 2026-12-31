@@ -977,15 +977,91 @@ required = true
 root = "template"
 skip = []
 exclude = [".DS_Store"]
+
+[docs]
+dir = "zdocs"
+auto_index = true
+
+[[docs.topics]]
+path = "architecture.md"
+title = "Architecture"
+summary = "Directory layout, boundaries, and data flow"
+tags = ["architecture", "layout"]
+
+[[docs.topics]]
+path = "conventions.md"
+title = "Coding Conventions"
+summary = "Write-this / Not-that idioms, error handling, and pitfalls"
+tags = ["conventions", "style"]
+
+[[docs.topics]]
+path = "packages.md"
+title = "Approved Packages"
+summary = "Chosen libraries, exact APIs, and reusable recipes"
+tags = ["packages", "recipes"]
+
+[context]
+summary = "{{ project_name }} scaffolded from $clean"
+paths = { docs = "zdocs/INDEX.md" }
+commands = {}
+packages = {}
+notes = ["Read zdocs/INDEX.md before adding new dependencies or patterns"]
 """
     let readme_tpl = """
 # {{ project_name }}
 
-Scaffolded with `$clean`.
+Scaffolded with `$clean`. See [`zdocs/INDEX.md`](./zdocs/INDEX.md) for stack architecture, conventions, and approved packages.
 """
+    let arch_tpl = """
+# {{ project_name }} Architecture
+
+Describe the folder layout, module ownership boundaries, and request/data flow for this stack.
+
+## Directory Map
+
+- `zdocs/` — Stack knowledge packs and reusable recipes (`zpkg docs list`).
+"""
+    let conv_tpl = """
+# Coding Conventions
+
+Keep rules concise and actionable so both humans and AI coding agents stay consistent.
+
+## Write This / Not That
+
+| Write | Not | Why |
+| :--- | :--- | :--- |
+| Explicit, typed error paths | Silent fallbacks | Keeps failures diagnosable |
+
+## Pitfalls
+
+- Document common version-specific traps and anti-patterns here.
+"""
+    let pkgs_tpl = """
+# Approved Packages & Reusable Patterns
+
+List the approved packages chosen for this stack, their exact idioms, and canonical recipes.
+
+## Packages
+
+- Add each core library with its intended role and version-specific usage notes.
+"""
+    let tdir = std.path.join(dir, "template")
+    let zdir = std.path.join(tdir, "zdocs")
     let mpath = std.path.join(dir, "stack.toml")
-    let rpath = std.path.join(std.path.join(dir, "template"), "README.md")
+    let rpath = std.path.join(tdir, "README.md")
+    let apath = std.path.join(zdir, "architecture.md")
+    let cpath = std.path.join(zdir, "conventions.md")
+    let ppath = std.path.join(zdir, "packages.md")
     write_file_bytes(mpath, std.bytes.of_str(stack_toml).view_of(), false)?
     write_file_bytes(rpath, std.bytes.of_str(readme_tpl).view_of(), false)?
-    ["stack.toml", "template/README.md"]
+    write_file_bytes(apath, std.bytes.of_str(arch_tpl).view_of(), false)?
+    write_file_bytes(cpath, std.bytes.of_str(conv_tpl).view_of(), false)?
+    write_file_bytes(ppath, std.bytes.of_str(pkgs_tpl).view_of(), false)?
+    [
+        "stack.toml",
+        "template/README.md",
+        "template/zdocs/architecture.md",
+        "template/zdocs/conventions.md",
+        "template/zdocs/packages.md",
+    ]
 }
