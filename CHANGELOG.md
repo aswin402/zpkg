@@ -4,6 +4,37 @@ All notable changes to **zpkg** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.3.0] - 2026-12-31
+
+Adds composable Blood-style `zdocs/` AI knowledge packs (`zpkg docs`), declarative `[context]` project briefs (`zpkg context`), offline stack and tap catalog validation (`zpkg validate`) with `doctor` `zdocs/` health checks, and MCP `docs`/`context` primitives plus a canonical `--root <PATH>` workspace jail.
+
+### Added
+
+- **Composable `zdocs/` Knowledge Packs (`[docs]` & `zpkg docs`)**
+  - Optional `[docs]` (`dir`, `auto_index`) and `[[docs.topics]]` (`path`, `title`, `summary`, `tags`) sections in `stack.toml`, with template variable rendering, post-order layer composition, and backward-compatible `zpkg.json` persistence.
+  - Auto-maintained compact `zdocs/INDEX.md` regenerated automatically on `zpkg new`, `zpkg apply`, `zpkg update`, and `zpkg docs sync` while preserving team notes below a standalone `<!-- zpkg:local -->` marker line and excluding auto-generated `INDEX.md` from false 3-way drift.
+  - On-demand CLI lookup commands (`zpkg docs list [--tag]`, `zpkg docs show <topic>`, `zpkg docs search <query>` with `pkg/fuzzy` ranking and 1-based line snippets, and `zpkg docs sync`).
+  - Upgraded `zpkg init-stack` to scaffold a Blood-style starter `template/zdocs/` pack (`architecture.md`, `conventions.md` with a *Write This / Not That* table, and `packages.md`) alongside `[docs]` and `[context]` in `stack.toml`.
+- **Declarative Project Context Brief (`[context]` & `zpkg context`)**
+  - Optional zero-hardcoded `[context]` section in `stack.toml` supporting arbitrary author-defined `summary`, `paths`, `commands`, `packages`, and `notes` maps that fold deterministically across composed layers and applied entries in `zpkg.json`.
+  - `zpkg context [--dir <PATH>]` emits a compact Turn-1 brief for humans and AI coding agents (human text + `--json`).
+- **Offline Stack & Tap Validation (`zpkg validate`) & `doctor` `zdocs/` Check**
+  - `zpkg validate <source> [--ref] [--subdir] [--catalog]` validates `stack.toml` and `catalog.toml` manifests, dry-renders every template and `when` expression, verifies declared `[[docs.topics]]` paths and relative markdown links inside `zdocs/`, detects duplicate catalog stack names, and checks symlink safety offline without creating `config.toml`.
+  - Added an 8th check (`zdocs`) to `zpkg doctor` verifying project `zdocs/` integrity, declared topic existence, `INDEX.md` presence, and symlink rejection.
+- **MCP `v0.3.0` Tools, Resources & `--root <PATH>` Workspace Jail**
+  - Added 4 read-only MCP tools (`zpkg_context`, `zpkg_docs_list`, `zpkg_docs_read`, `zpkg_docs_search` — 12 tools total) and 2 static resources (`zpkg://context`, `zpkg://zdocs` — 4 resources total), with tightened `open_world_hint` annotations on local tools.
+  - Added `zpkg serve --root <PATH>` enforcing canonical, symlink-aware path containment across all project/target arguments (`dir`, `target_dir`, including omitted `target_dir` and nested non-existent paths) while still allowing stack `source` resolution from taps and Git repos.
+
+### Security
+
+- Rejected path-traversal and collapsing/dot relative paths (`..`, `.`, `a/..`, absolute paths) across `[docs].dir`, `[[docs.topics]].path`, rendered topic paths, `zpkg.json` `files` keys, and omitted MCP `target_dir` defaults.
+- Enforced symlink rejection across `zdocs/` directory segments, `zdocs/INDEX.md`, topic `.md` files, `zpkg.json`, and local relative stack directories inside `catalog.toml` during `zpkg validate`.
+- Verified MCP `--root` workspace jail against parent traversal, sibling-prefix paths, absolute escapes, symlink escapes inside `--root`, dangling symlinks, and valid symlinked `--root` directories.
+
+### Verification
+
+- 110 offline unit, integration, security regression, MCP stdio, TUI `TestApp`, and end-to-end CLI tests passing (`blood test`), clean `blood check`, zero `blood lint` warnings, and verified native binary build (`blood build zpkg.main -o ./zpkg`).
+
 ## [v0.2.0] - 2026-12-31
 
 Adds native environment and project diagnostics (`zpkg doctor`), a native Blood stdio MCP server (`zpkg serve`), and an interactive fuzzy TUI stack picker (`pkg/tui`), while tightening trust and read-only guarantees across all entrypoints.
