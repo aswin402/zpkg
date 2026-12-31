@@ -308,3 +308,81 @@ test "rejects symlinked template root directory and preserves binary passthrough
         assert bf.bytes == raw_bin
     }
 }
+
+test "compose_stack merges context and docs topics across parent and child layers with template rendering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_layers_ctx_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_dir = tmp.join("db-layer")?
+        write_file_str(std.path.join(db_dir, "stack.toml"), """
+name = "db-layer"
+version = "0.1.0"
+kind = "layer"
+[[vars]]
+name = "db_name"
+default = "appdb"
+[[docs.topics]]
+path = "packages/db.md"
+title = "DB ({{ db_name }})"
+summary = "Database usage"
+tags = ["db"]
+[context]
+summary = "DB layer summary"
+paths = { migrations = "db/migrations", shared = "from-child" }
+commands = { migrate = "db migrate {{ db_name }}" }
+packages = { drizzle = "Typed SQL ORM" }
+notes = ["Run migrations before deploy", "Shared note"]
+""")?
+        write_file_str(std.path.join(db_dir, "template/zdocs/packages/db.md"), "# DB {{ db_name }}\n")?
+
+        let app_dir = tmp.join("app-stack")?
+        write_file_str(std.path.join(app_dir, "stack.toml"), """
+name = "app-stack"
+version = "0.2.0"
+kind = "project"
+[[vars]]
+name = "project_name"
+default = "acme"
+[[layers]]
+source = "../db-layer"
+vars = { db_name = "{{ project_name }}_db" }
+[docs]
+dir = "zdocs"
+auto_index = true
+[[docs.topics]]
+path = "architecture.md"
+title = "{{ project_name }} Architecture"
+summary = "Core app layout"
+tags = ["arch"]
+[context]
+summary = "{{ project_name }} service"
+paths = { entry = "src/main.ts", shared = "from-parent" }
+commands = { test = "bun test" }
+packages = { hono = "Web framework" }
+notes = ["Shared note", "Prefer pure modules"]
+""")?
+        write_file_str(std.path.join(app_dir, "template/zdocs/architecture.md"), "# {{ project_name }} Architecture\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("zpkg_home")?)?
+        let resolved = zpkg.source.resolve_source(zpkg.source_parse.parse_source(app_dir, .None, .None, .None)?, cfg, false)?
+        let composed = compose_stack(resolved, std.OrderedMap.new<str, str>(), { _, _ => .None }, cfg, false)?
+        assert composed.docs_dir == "zdocs"
+        assert composed.docs_auto_index == true
+        assert composed.context.summary == "acme service"
+        assert composed.context.paths.get("migrations")? == "db/migrations"
+        assert composed.context.paths.get("entry")? == "src/main.ts"
+        assert composed.context.paths.get("shared")? == "from-parent"
+        assert composed.context.commands.get("migrate")? == "db migrate acme_db"
+        assert composed.context.commands.get("test")? == "bun test"
+        assert composed.context.packages.get("drizzle")? == "Typed SQL ORM"
+        assert composed.context.packages.get("hono")? == "Web framework"
+        // Deduplicated notes in post-order
+        assert composed.context.notes.len() == 3
+        assert composed.docs_topics.len() == 2
+        assert composed.docs_topics[0].path == "packages/db.md"
+        assert composed.docs_topics[0].title == "DB (acme_db)"
+        assert composed.docs_topics[1].path == "architecture.md"
+        assert composed.docs_topics[1].title == "acme Architecture"
+    }
+}

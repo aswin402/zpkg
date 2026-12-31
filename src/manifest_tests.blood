@@ -264,3 +264,107 @@ test "rejects escaping subdir and malformed base_snapshot in zpkg.json" {
     let bad_snap = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "blake3:../../etc", "answers": {}, "layers": [], "files": {}}]}"#
     assert (try parse_project_lock(bad_snap, "zpkg.json")).is_err()
 }
+
+test "parse_stack_toml parses optional docs and context sections and rejects unsafe docs paths" {
+    let raw = """
+name = "web-app"
+version = "1.0.0"
+kind = "project"
+
+[docs]
+dir = "zdocs"
+auto_index = true
+
+[[docs.topics]]
+path = "architecture.md"
+title = "Architecture"
+summary = "Folder layout and boundaries"
+tags = ["layout", "core"]
+
+[context]
+summary = "Full-stack app"
+paths = { entry = "src/main.ts", tests = "tests/" }
+commands = { test = "bun test", build = "bun run build" }
+packages = { hono = "HTTP router" }
+notes = ["Use strict types"]
+"""
+    let m = parse_stack_toml(raw, "stack.toml")?
+    assert m.docs.dir == "zdocs"
+    assert m.docs.auto_index == true
+    assert m.docs.topics.len() == 1
+    assert m.docs.topics[0].path == "architecture.md"
+    assert m.docs.topics[0].title == "Architecture"
+    assert m.docs.topics[0].summary == "Folder layout and boundaries"
+    assert m.docs.topics[0].tags.len() == 2
+    assert m.context.summary == "Full-stack app"
+    assert m.context.paths.get("entry")? == "src/main.ts"
+    assert m.context.commands.get("test")? == "bun test"
+    assert m.context.packages.get("hono")? == "HTTP router"
+    assert m.context.notes.len() == 1
+    assert m.context.notes[0] == "Use strict types"
+
+    // Unsafe docs.dir and topic path rejected
+    let bad_dir = "name = \"x\"\nversion = \"0.1.0\"\n[docs]\ndir = \"../escape\"\n"
+    assert (try parse_stack_toml(bad_dir, "stack.toml")).is_err()
+
+    let bad_topic = "name = \"x\"\nversion = \"0.1.0\"\n[[docs.topics]]\npath = \"/etc/passwd\"\n"
+    assert (try parse_stack_toml(bad_topic, "stack.toml")).is_err()
+}
+
+test "project_lock round-trips applied entry context, docs_dir, docs_topics and rejects traversal file keys" {
+    let paths = std.OrderedMap.new<str, str>()
+    paths.insert("entry", "src/main.blood")
+    let cmds = std.OrderedMap.new<str, str>()
+    cmds.insert("test", "blood test")
+    let pkgs = std.OrderedMap.new<str, str>()
+    pkgs.insert("toml", "TOML parser")
+    let ctx = StackContext {
+        summary: "Native Blood CLI",
+        paths: move paths,
+        commands: move cmds,
+        packages: move pkgs,
+        notes: ["Zero hardcoded defaults"],
+    }
+    let topics: Vec<DocTopicDef> = [
+        DocTopicDef { path: "architecture.md", title: "Arch", summary: "Layout", tags: ["core"] },
+    ]
+    let lock = ProjectLock {
+        schema_version: 1,
+        project_name: "demo",
+        applied: [
+            AppliedEntry {
+                id: "starter",
+                kind: StackKind.Project,
+                source: "./starter",
+                tap: "",
+                ref_name: "",
+                rev: "",
+                subdir: "",
+                stack_version: "0.1.0",
+                base_snapshot: "",
+                answers: std.OrderedMap.new<str, str>(),
+                layers: [],
+                files: std.OrderedMap.new<str, TrackedFile>(),
+                docs_dir: "zdocs",
+                docs_auto_index: true,
+                context: move ctx,
+                docs_topics: move topics,
+            },
+        ],
+    }
+    let encoded = encode_project_lock(lock)
+    let decoded = parse_project_lock(encoded, "zpkg.json")?
+    assert decoded.applied[0].docs_dir == "zdocs"
+    assert decoded.applied[0].docs_auto_index == true
+    assert decoded.applied[0].context.summary == "Native Blood CLI"
+    assert decoded.applied[0].context.paths.get("entry")? == "src/main.blood"
+    assert decoded.applied[0].context.commands.get("test")? == "blood test"
+    assert decoded.applied[0].context.packages.get("toml")? == "TOML parser"
+    assert decoded.applied[0].context.notes == ["Zero hardcoded defaults"]
+    assert decoded.applied[0].docs_topics.len() == 1
+    assert decoded.applied[0].docs_topics[0].path == "architecture.md"
+
+    // Path-traversal key inside zpkg.json files map must be rejected
+    let bad_files = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "", "answers": {}, "layers": [], "files": {"../../etc/passwd": {"hash": "blake3:aa", "mode": "replace"}}}]}"#
+    assert (try parse_project_lock(bad_files, "zpkg.json")).is_err()
+}

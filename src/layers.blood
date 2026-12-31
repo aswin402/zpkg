@@ -38,6 +38,10 @@ pub struct ComposedStack {
     pub files: std.OrderedMap<str, VirtualFile>,
     pub installs: Vec<PlannedInstall>,
     pub hooks: Vec<PlannedHook>,
+    pub docs_dir: str,
+    pub docs_auto_index: bool,
+    pub docs_topics: Vec<zpkg.manifest.DocTopicDef>,
+    pub context: zpkg.manifest.StackContext,
 }
 
 pub fn deep_json_merge(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
@@ -507,6 +511,78 @@ priv fn parent_source_spec(resolved: zpkg.source.ResolvedSource) -> zpkg.source_
     }
 }
 
+priv fn render_str_map_values(
+    m: std.OrderedMap<str, str>,
+    vars: std.OrderedMap<str, str>,
+    origin_label: str,
+) -> std.OrderedMap<str, str> fails { zpkg.error.ZpkgError } {
+    let out = std.OrderedMap.new<str, str>()
+    let keys: Vec<str> = []
+    m.for_each { k, _ => keys.push(k.clone()) }
+    for k in keys {
+        let v = m.get(k) catch { NotFound { .. } => continue }
+        let rv = zpkg.template.render_str(v, vars, origin_label)?
+        out.insert(k.clone(), move rv)
+    }
+    out
+}
+
+priv fn render_stack_context(
+    ctx: zpkg.manifest.StackContext,
+    vars: std.OrderedMap<str, str>,
+    origin_label: str,
+) -> zpkg.manifest.StackContext fails { zpkg.error.ZpkgError } {
+    let summary = if ctx.summary.is_empty() {
+        ""
+    } else {
+        zpkg.template.render_str(ctx.summary, vars, origin_label)?
+    }
+    let paths = render_str_map_values(ctx.paths, vars, origin_label)?
+    let commands = render_str_map_values(ctx.commands, vars, origin_label)?
+    let packages = render_str_map_values(ctx.packages, vars, origin_label)?
+    let notes: Vec<str> = []
+    for n in ctx.notes {
+        let rn = zpkg.template.render_str(n, vars, origin_label)?
+        notes.push(move rn)
+    }
+    zpkg.manifest.StackContext {
+        summary,
+        paths: move paths,
+        commands: move commands,
+        packages: move packages,
+        notes,
+    }
+}
+
+priv fn render_doc_topics(
+    topics: Vec<zpkg.manifest.DocTopicDef>,
+    vars: std.OrderedMap<str, str>,
+    origin_label: str,
+) -> Vec<zpkg.manifest.DocTopicDef> fails { zpkg.error.ZpkgError } {
+    let out: Vec<zpkg.manifest.DocTopicDef> = []
+    for t in topics {
+        let raw_p = zpkg.template.render_rel_path(t.path, vars)?
+        let safe_p = zpkg.source_parse.validate_contained_relpath(raw_p, false, "$origin_label [[docs.topics]].path")?
+        let title = if t.title.is_empty() {
+            ""
+        } else {
+            zpkg.template.render_str(t.title, vars, origin_label)?
+        }
+        let summary = if t.summary.is_empty() {
+            ""
+        } else {
+            zpkg.template.render_str(t.summary, vars, origin_label)?
+        }
+        out.push(zpkg.manifest.DocTopicDef {
+            path: safe_p,
+            title,
+            summary,
+            tags: t.tags.clone(),
+        })
+    }
+    out
+}
+
 priv fn resolve_layer_node(
     resolved: zpkg.source.ResolvedSource,
     is_root: bool,
@@ -524,6 +600,8 @@ priv fn resolve_layer_node(
     mut out_files: std.OrderedMap<str, VirtualFile>,
     mut out_installs: Vec<PlannedInstall>,
     mut out_hooks: Vec<PlannedHook>,
+    mut out_topics: Vec<zpkg.manifest.DocTopicDef>,
+    mut out_ctx: zpkg.manifest.StackContext,
 ) -> (zpkg.manifest.StackManifest, std.OrderedMap<str, str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
     let manifest = load_stack_manifest(resolved.stack_dir)?
     let node_key = "${resolved.canonical_source}::${resolved.subdir}"
@@ -670,6 +748,8 @@ priv fn resolve_layer_node(
             mut out_files,
             mut out_installs,
             mut out_hooks,
+            mut out_topics,
+            mut out_ctx,
         )?
     }
 
@@ -679,6 +759,13 @@ priv fn resolve_layer_node(
 
     // Render this stack's own template/ on top of its layers
     render_stack_template_into(manifest, resolved, vars, mut out_files)?
+
+    // Render and merge [context] and [[docs.topics]] post-order
+    let origin_label = "${manifest.name}/stack.toml"
+    let rendered_ctx = render_stack_context(manifest.context, vars, origin_label)?
+    out_ctx = zpkg.manifest.merge_stack_context(out_ctx, rendered_ctx)
+    let rendered_topics = render_doc_topics(manifest.docs.topics, vars, origin_label)?
+    out_topics = zpkg.manifest.merge_doc_topics(out_topics, rendered_topics)
 
     // Record layer metadata (if not root)
     if !is_root {
@@ -744,6 +831,8 @@ pub fn compose_stack_interactive(
     let out_files = std.OrderedMap.new<str, VirtualFile>()
     let out_installs: Vec<PlannedInstall> = []
     let out_hooks: Vec<PlannedHook> = []
+    let out_topics: Vec<zpkg.manifest.DocTopicDef> = []
+    let out_ctx = zpkg.manifest.StackContext.empty()
 
     let (root_manifest, root_answers) = resolve_layer_node(
         resolved,
@@ -762,8 +851,12 @@ pub fn compose_stack_interactive(
         mut out_files,
         mut out_installs,
         mut out_hooks,
+        mut out_topics,
+        mut out_ctx,
     )?
 
+    let docs_dir = root_manifest.docs.dir.clone()
+    let docs_auto_index = root_manifest.docs.auto_index
     ComposedStack {
         root_manifest,
         root_resolved: resolved.clone(),
@@ -772,6 +865,10 @@ pub fn compose_stack_interactive(
         files: out_files,
         installs: out_installs,
         hooks: out_hooks,
+        docs_dir,
+        docs_auto_index,
+        docs_topics: out_topics,
+        context: move out_ctx,
     }
 }
 
@@ -789,6 +886,8 @@ pub fn compose_stack_pinned(
     let out_files = std.OrderedMap.new<str, VirtualFile>()
     let out_installs: Vec<PlannedInstall> = []
     let out_hooks: Vec<PlannedHook> = []
+    let out_topics: Vec<zpkg.manifest.DocTopicDef> = []
+    let out_ctx = zpkg.manifest.StackContext.empty()
 
     provide { std.sys.Stdio.Null } {
         let (root_manifest, root_answers) = resolve_layer_node(
@@ -808,8 +907,12 @@ pub fn compose_stack_pinned(
             mut out_files,
             mut out_installs,
             mut out_hooks,
+            mut out_topics,
+            mut out_ctx,
         )?
 
+        let docs_dir = root_manifest.docs.dir.clone()
+        let docs_auto_index = root_manifest.docs.auto_index
         return ComposedStack {
             root_manifest,
             root_resolved: resolved.clone(),
@@ -818,6 +921,10 @@ pub fn compose_stack_pinned(
             files: out_files,
             installs: out_installs,
             hooks: out_hooks,
+            docs_dir,
+            docs_auto_index,
+            docs_topics: out_topics,
+            context: move out_ctx,
         }
     }
 }

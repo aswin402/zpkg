@@ -87,6 +87,117 @@ pub struct HookDef {
 }
 
 @derive(std.Eq, std.Show)
+pub struct DocTopicDef {
+    pub path: str,
+    pub title: str,
+    pub summary: str,
+    pub tags: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DocsConfig {
+    pub dir: str,
+    pub auto_index: bool,
+    pub topics: Vec<DocTopicDef>,
+}
+
+pub fn DocsConfig.default_cfg() -> DocsConfig {
+    DocsConfig { dir: "zdocs", auto_index: true, topics: [] }
+}
+
+@derive(std.Eq, std.Show)
+pub struct StackContext {
+    pub summary: str,
+    pub paths: std.OrderedMap<str, str>,
+    pub commands: std.OrderedMap<str, str>,
+    pub packages: std.OrderedMap<str, str>,
+    pub notes: Vec<str>,
+}
+
+pub fn StackContext.empty() -> StackContext {
+    StackContext {
+        summary: "",
+        paths: std.OrderedMap.new<str, str>(),
+        commands: std.OrderedMap.new<str, str>(),
+        packages: std.OrderedMap.new<str, str>(),
+        notes: [],
+    }
+}
+
+pub fn StackContext.is_empty(c: StackContext) -> bool {
+    c.summary.trim().is_empty()
+        && c.paths.is_empty()
+        && c.commands.is_empty()
+        && c.packages.is_empty()
+        && c.notes.is_empty()
+}
+
+pub fn merge_stack_context(base: StackContext, overlay: StackContext) -> StackContext {
+    let summary = if !overlay.summary.trim().is_empty() {
+        overlay.summary.clone()
+    } else {
+        base.summary.clone()
+    }
+    let paths = std.OrderedMap.new<str, str>()
+    base.paths.for_each { k, v => paths.insert(k.clone(), v.clone()) }
+    overlay.paths.for_each { k, v => paths.insert(k.clone(), v.clone()) }
+
+    let commands = std.OrderedMap.new<str, str>()
+    base.commands.for_each { k, v => commands.insert(k.clone(), v.clone()) }
+    overlay.commands.for_each { k, v => commands.insert(k.clone(), v.clone()) }
+
+    let packages = std.OrderedMap.new<str, str>()
+    base.packages.for_each { k, v => packages.insert(k.clone(), v.clone()) }
+    overlay.packages.for_each { k, v => packages.insert(k.clone(), v.clone()) }
+
+    let notes: Vec<str> = []
+    let seen = Set.new<str>()
+    for n in base.notes {
+        let t = n.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            let _ = seen.insert(t.clone())
+            notes.push(n.clone())
+        }
+    }
+    for n in overlay.notes {
+        let t = n.trim()
+        if !t.is_empty() && !seen.contains(t) {
+            let _ = seen.insert(t.clone())
+            notes.push(n.clone())
+        }
+    }
+
+    StackContext {
+        summary,
+        paths: move paths,
+        commands: move commands,
+        packages: move packages,
+        notes,
+    }
+}
+
+pub fn merge_doc_topics(base: Vec<DocTopicDef>, overlay: Vec<DocTopicDef>) -> Vec<DocTopicDef> {
+    let out: Vec<DocTopicDef> = []
+    for t in base {
+        out.push(t.clone())
+    }
+    for t in overlay {
+        let found: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].path == t.path {
+                found = .Some(i)
+            }
+        }
+        if found is .Some(idx) {
+            let _ = out.replace(idx, t.clone()) catch { NotFound { .. } => t.clone() }
+        } else {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+@derive(std.Eq, std.Show)
 pub struct StackManifest {
     pub name: str,
     pub version: str,
@@ -99,6 +210,8 @@ pub struct StackManifest {
     pub files: Vec<FileRule>,
     pub install: Vec<InstallStep>,
     pub hooks: Vec<HookDef>,
+    pub docs: DocsConfig,
+    pub context: StackContext,
 }
 
 @derive(std.Eq, std.Show)
@@ -147,6 +260,10 @@ pub struct AppliedEntry {
     pub answers: std.OrderedMap<str, str>,
     pub layers: Vec<AppliedLayer>,
     pub files: std.OrderedMap<str, TrackedFile>,
+    pub docs_dir: str = "zdocs",
+    pub docs_auto_index: bool = true,
+    pub context: StackContext = StackContext.empty(),
+    pub docs_topics: Vec<DocTopicDef> = [],
 }
 
 @derive(std.Eq, std.Show)
@@ -288,6 +405,29 @@ priv fn toml_scalar_to_str(v: toml.Value, path: str, field: str) -> str fails { 
         .Int { v: n } => "$n",
         .Float { v: f } => "$f",
         _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "expected scalar value for '$field'" },
+    }
+}
+
+priv fn read_str_table(v: toml.Value, key: str, path: str) -> std.OrderedMap<str, str> fails { zpkg.error.ZpkgError } {
+    let out = std.OrderedMap.new<str, str>()
+    match v.get(key) {
+        .None => {}
+        .Some(.Table { entries }) => {
+            for entry in entries {
+                let s = toml_scalar_to_str(entry.value, path, "$key.${entry.key}")?
+                out.insert(entry.key.clone(), move s)
+            }
+        }
+        .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "field '$key' must be a table" },
+    }
+    out
+}
+
+priv fn get_opt_bool_strict(v: toml.Value, key: str, path: str) -> Option<bool> fails { zpkg.error.ZpkgError } {
+    match v.get(key) {
+        .None => .None,
+        .Some(.Bool { v: b }) => .Some(b),
+        .Some(_) => fail zpkg.error.ZpkgError.InvalidManifest { path: path.clone(), msg: "field '$key' must be a boolean" },
     }
 }
 
@@ -461,6 +601,65 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
         }
     }
 
+    // [docs] and [[docs.topics]]
+    let docs_dir = "zdocs"
+    let docs_auto_index = true
+    let docs_topics: Vec<DocTopicDef> = []
+    if doc.get("docs") is .Some(dval) {
+        match dval {
+            .Table { .. } => {
+                if get_opt_str_strict(dval, "dir", path_label)? is .Some(d_raw) {
+                    let d = d_raw.trim()
+                    if d.is_empty() {
+                        fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[docs].dir cannot be empty" }
+                    }
+                    docs_dir = zpkg.source_parse.validate_contained_relpath(d, false, "$path_label [docs].dir")?
+                }
+                if get_opt_bool_strict(dval, "auto_index", path_label)? is .Some(ai) {
+                    docs_auto_index = ai
+                }
+                if dval.get("topics") is .Some(tval) {
+                    match tval {
+                        .Array { items } => {
+                            for item in items {
+                                let raw_p = (get_opt_str_strict(item, "path", path_label)? ?? "").trim()
+                                if raw_p.is_empty() {
+                                    fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[docs.topics]] entry missing 'path'" }
+                                }
+                                let clean_p = zpkg.source_parse.validate_contained_relpath(raw_p, false, "$path_label [[docs.topics]].path")?
+                                let title = (get_opt_str_strict(item, "title", path_label)? ?? "").trim()
+                                let summary = (get_opt_str_strict(item, "summary", path_label)? ?? "").trim()
+                                let tags = read_str_list(item, "tags", path_label)?
+                                docs_topics.push(DocTopicDef { path: clean_p, title, summary, tags })
+                            }
+                        }
+                        _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[docs].topics must be an array of tables" },
+                    }
+                }
+            }
+            _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "'docs' must be a table" },
+        }
+    }
+
+    // [context]
+    let ctx_summary = ""
+    let ctx_paths = std.OrderedMap.new<str, str>()
+    let ctx_commands = std.OrderedMap.new<str, str>()
+    let ctx_packages = std.OrderedMap.new<str, str>()
+    let ctx_notes: Vec<str> = []
+    if doc.get("context") is .Some(cval) {
+        match cval {
+            .Table { .. } => {
+                ctx_summary = (get_opt_str_strict(cval, "summary", path_label)? ?? "").trim()
+                ctx_paths = read_str_table(cval, "paths", path_label)?
+                ctx_commands = read_str_table(cval, "commands", path_label)?
+                ctx_packages = read_str_table(cval, "packages", path_label)?
+                ctx_notes = read_str_list(cval, "notes", path_label)?
+            }
+            _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "'context' must be a table" },
+        }
+    }
+
     StackManifest {
         name,
         version,
@@ -473,6 +672,14 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
         files,
         install: installs,
         hooks,
+        docs: DocsConfig { dir: docs_dir, auto_index: docs_auto_index, topics: docs_topics },
+        context: StackContext {
+            summary: ctx_summary,
+            paths: move ctx_paths,
+            commands: move ctx_commands,
+            packages: move ctx_packages,
+            notes: ctx_notes,
+        },
     }
 }
 
@@ -522,6 +729,36 @@ priv fn json_read_str_map(v: std.json.Value) -> std.OrderedMap<str, str> {
         _ => {}
     }
     m
+}
+
+priv fn json_read_str_vec(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    out.push(s.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn json_read_context(v: std.json.Value) -> StackContext {
+    let summary = json_get_str(v, "summary")
+    let paths = if v.get_view("paths") is .Some(pv) { json_read_str_map(pv) } else { std.OrderedMap.new<str, str>() }
+    let commands = if v.get_view("commands") is .Some(cv) { json_read_str_map(cv) } else { std.OrderedMap.new<str, str>() }
+    let packages = if v.get_view("packages") is .Some(kv) { json_read_str_map(kv) } else { std.OrderedMap.new<str, str>() }
+    let notes = if v.get_view("notes") is .Some(nv) { json_read_str_vec(nv) } else { [] }
+    StackContext {
+        summary,
+        paths: move paths,
+        commands: move commands,
+        packages: move packages,
+        notes,
+    }
 }
 
 pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpkg.error.ZpkgError } {
@@ -610,6 +847,7 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                         match fv {
                             .Object { keys: fkeys, values: fvals } => {
                                 for fi in 0..fkeys.len() {
+                                    let safe_fkey = zpkg.source_parse.validate_contained_relpath(fkeys[fi], false, "$path_label applied[$i].files")?
                                     let fobj = fvals[fi]
                                     let hash = json_get_str(fobj, "hash")
                                     let mode_s = json_get_str(fobj, "mode")
@@ -620,7 +858,45 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                                             _ => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid file mode '$mode_s'" }
                                         }
                                     }
-                                    files.insert(fkeys[fi].clone(), TrackedFile { hash, mode })
+                                    files.insert(safe_fkey, TrackedFile { hash, mode })
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let raw_docs_dir = json_get_str(item, "docs_dir")
+                    let docs_dir = if raw_docs_dir.is_empty() {
+                        "zdocs"
+                    } else {
+                        zpkg.source_parse.validate_contained_relpath(raw_docs_dir, false, "$path_label applied[$i].docs_dir")?
+                    }
+                    let docs_auto_index = if item.get_view("docs_auto_index") is .Some(dv) {
+                        dv.as_bool() ?? true
+                    } else {
+                        true
+                    }
+                    let context = if item.get_view("context") is .Some(cv) {
+                        json_read_context(cv)
+                    } else {
+                        StackContext.empty()
+                    }
+                    let docs_topics: Vec<DocTopicDef> = []
+                    if item.get_view("docs_topics") is .Some(dtv) {
+                        match dtv {
+                            .List { items: titems } => {
+                                for ti in 0..titems.len() {
+                                    let t = titems[ti]
+                                    let raw_tp = json_get_str(t, "path")
+                                    if !raw_tp.is_empty() {
+                                        let safe_tp = zpkg.source_parse.validate_contained_relpath(raw_tp, false, "$path_label applied[$i].docs_topics[$ti].path")?
+                                        let tags = if t.get_view("tags") is .Some(tg) { json_read_str_vec(tg) } else { [] }
+                                        docs_topics.push(DocTopicDef {
+                                            path: safe_tp,
+                                            title: json_get_str(t, "title"),
+                                            summary: json_get_str(t, "summary"),
+                                            tags,
+                                        })
+                                    }
                                 }
                             }
                             _ => {}
@@ -639,6 +915,10 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                         answers: move answers,
                         layers,
                         files: move files,
+                        docs_dir,
+                        docs_auto_index,
+                        context: move context,
+                        docs_topics,
                     })
                 }
             }
@@ -695,6 +975,54 @@ pub fn encode_project_lock(lock: ProjectLock) -> str {
                             w.field_object(fpath) { mut w =>
                                 w.field_str("hash", tf.hash)
                                 w.field_str("mode", merge_mode_str(tf.mode))
+                            }
+                        }
+                    }
+                    if !entry.docs_dir.is_empty() && entry.docs_dir != "zdocs" {
+                        w.field_str("docs_dir", entry.docs_dir)
+                    }
+                    if !entry.docs_auto_index {
+                        w.field_bool("docs_auto_index", false)
+                    }
+                    if !entry.context.is_empty() {
+                        w.field_object("context") { mut w =>
+                            if !entry.context.summary.is_empty() {
+                                w.field_str("summary", entry.context.summary)
+                            }
+                            if !entry.context.paths.is_empty() {
+                                w.key("paths")
+                                write_str_map_json(mut w, entry.context.paths)
+                            }
+                            if !entry.context.commands.is_empty() {
+                                w.key("commands")
+                                write_str_map_json(mut w, entry.context.commands)
+                            }
+                            if !entry.context.packages.is_empty() {
+                                w.key("packages")
+                                write_str_map_json(mut w, entry.context.packages)
+                            }
+                            if !entry.context.notes.is_empty() {
+                                w.field_array("notes") { mut w =>
+                                    for n in entry.context.notes {
+                                        w.str(n)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !entry.docs_topics.is_empty() {
+                        w.field_array("docs_topics") { mut w =>
+                            for dt in entry.docs_topics {
+                                w.object { mut w =>
+                                    w.field_str("path", dt.path)
+                                    w.field_str("title", dt.title)
+                                    w.field_str("summary", dt.summary)
+                                    w.field_array("tags") { mut w =>
+                                        for tg in dt.tags {
+                                            w.str(tg)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
