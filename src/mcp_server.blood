@@ -6,6 +6,18 @@ pub struct ServeOptions {
     pub trust: bool = false,
     pub offline: bool = false,
     pub home_opt: Option<str> = .None,
+    pub root_dir: Option<str> = .None,
+}
+
+priv struct ToolSpec {
+    name: str,
+    title: str,
+    description: str,
+    schema_json: str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
 }
 
 priv fn parse_schema(raw: str) -> mcp.Schema fails { zpkg.error.ZpkgError } {
@@ -14,104 +26,228 @@ priv fn parse_schema(raw: str) -> mcp.Schema fails { zpkg.error.ZpkgError } {
     }
 }
 
-priv fn make_tool(
-    name: str,
-    title: str,
-    description: str,
-    schema_json: str,
-    read_only: bool,
-    destructive: bool,
-    idempotent: bool,
-) -> mcp.Tool fails { zpkg.error.ZpkgError } {
-    let schema = parse_schema(schema_json)?
-    let t = mcp.Tool.new(name.clone(), description.clone(), move schema)
-    let t2 = mcp.Tool.with_title(move t, title.clone())
+priv fn make_tool(spec: ToolSpec) -> mcp.Tool fails { zpkg.error.ZpkgError } {
+    let schema = parse_schema(spec.schema_json)?
+    let t = mcp.Tool.new(spec.name.clone(), spec.description.clone(), move schema)
+    let t2 = mcp.Tool.with_title(move t, spec.title.clone())
     mcp.Tool.with_annotations(
         move t2,
         mcp.Tool.Annotations {
-            title: .Some(title.clone()),
-            read_only_hint: .Some(read_only),
-            destructive_hint: .Some(destructive),
-            idempotent_hint: .Some(idempotent),
-            open_world_hint: .Some(true),
+            title: .Some(spec.title.clone()),
+            read_only_hint: .Some(spec.read_only),
+            destructive_hint: .Some(spec.destructive),
+            idempotent_hint: .Some(spec.idempotent),
+            open_world_hint: .Some(spec.open_world),
         },
     )
 }
 
+pub fn resolve_jailed_dir(
+    raw_opt: Option<str>,
+    root_opt: Option<str>,
+) -> str needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let .Some(root_raw) = root_opt else {
+        return if raw_opt is .Some(s) { s.clone() } else { "." }
+    }
+    let root_trim = root_raw.trim()
+    if root_trim.is_empty() {
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "--root workspace path cannot be empty" }
+    }
+    match try std.sys.Fs.stat(root_trim) {
+        .Err(e) => fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid --root workspace '$root_trim': $e" },
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                fail zpkg.error.ZpkgError.InvalidSource { msg: "--root workspace '$root_trim' is not a directory" }
+            }
+        }
+    }
+    let canon_root = std.path.resolve(root_trim) catch {
+        e => fail zpkg.error.ZpkgError.InvalidSource { msg: "cannot canonicalize --root '$root_trim': $e" }
+    }
+    let flavor = std.path.host_flavor()
+    let raw = (raw_opt ?? ".").trim()
+    if raw.contains("\0") {
+        fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+    }
+    if raw.is_empty() || raw == "." {
+        return canon_root
+    }
+    let joined = if std.path.is_abs_in(flavor, raw) {
+        raw.clone()
+    } else {
+        std.path.join_in(flavor, canon_root, raw)
+    }
+    let norm = std.path.normalize_in(flavor, joined)
+    if norm != canon_root && !std.path.is_under_in(flavor, norm, canon_root) {
+        fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+    }
+
+    // Walk up until we hit the deepest existing path entry (stopping at symlinks so resolve follows them!)
+    let cur = norm.clone()
+    let tail_rev: Vec<str> = []
+    while true {
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(_) => break,
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.NotFound {
+                    fail zpkg.error.io_err("stat '$cur'", e)
+                }
+                let fname = std.path.file_name_in(flavor, cur) catch {
+                    NotFound { .. } => fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+                }
+                if fname == ".." {
+                    fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+                }
+                tail_rev.push(fname)
+                let par = std.path.parent_in(flavor, cur) catch {
+                    NotFound { .. } => fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+                }
+                if par == cur {
+                    fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+                }
+                cur = par
+            }
+        }
+    }
+
+    let resolved_base = std.path.resolve(cur) catch {
+        _ => fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+    }
+    let final_path = resolved_base
+    let idx = tail_rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        final_path = std.path.join_in(flavor, final_path, tail_rev[idx])
+    }
+    final_path = std.path.normalize_in(flavor, final_path)
+    if final_path != canon_root && !std.path.is_under_in(flavor, final_path, canon_root) {
+        fail zpkg.error.ZpkgError.PathTraversal { path: raw }
+    }
+    final_path
+}
+
 pub fn build_catalog() -> mcp.Catalog fails { zpkg.error.ZpkgError } {
     let tools: Vec<mcp.Tool> = [
-        make_tool(
-            "zpkg_doctor",
-            "Inspect zpkg Environment & Project Health",
-            "Run diagnostic checks on git, sh, blood, zpkg home/config, registered taps, local cache, and optional project zpkg.json.",
-            r#"{"type":"object","properties":{"dir":{"type":"string","description":"Optional project directory to check for zpkg.json (default: .)"}}}"#,
-            true,
-            false,
-            true,
-        )?,
-        make_tool(
-            "zpkg_list_stacks",
-            "List & Search Tap Stacks",
-            "List or fuzzy-search project stacks and composable layers across registered zpkg taps.",
-            r#"{"type":"object","properties":{"tap":{"type":"string","description":"Filter by tap name"},"kind":{"type":"string","enum":["project","layer"],"description":"Filter by stack kind"},"category":{"type":"string","description":"Filter by category"},"query":{"type":"string","description":"Fuzzy search query"}}}"#,
-            true,
-            false,
-            true,
-        )?,
-        make_tool(
-            "zpkg_show_stack",
-            "Inspect Stack Metadata & Trust",
-            "Resolve and inspect a stack or layer source: metadata, composed layers, variables, files, installers, hooks, and per-source trust status.",
-            r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Stack source (tap alias, local dir, Git shorthand, or Git URL)"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional repository subdir override"}}}"#,
-            true,
-            false,
-            true,
-        )?,
-        make_tool(
-            "zpkg_diff",
-            "Compute 3-Way Template Drift",
-            "Compute 3-way drift between local project files and upstream stack templates without modifying disk.",
-            r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory containing zpkg.json (default: .)"},"id":{"type":"string","description":"Optional applied stack/layer id (default: all)"},"ref":{"type":"string","description":"Optional upstream Git ref override"},"prerelease":{"type":"boolean","description":"Include prerelease SemVer tags"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional template variable overrides"}}}"#,
-            true,
-            false,
-            true,
-        )?,
-        make_tool(
-            "zpkg_cache_list",
-            "List Local Cache Entries",
-            "List cached Git repositories and BLAKE3 base snapshots stored under ZPKG_HOME.",
-            r#"{"type":"object","properties":{}}"#,
-            true,
-            false,
-            true,
-        )?,
-        make_tool(
-            "zpkg_new",
-            "Scaffold New Project",
-            "Scaffold a new project from a stack source (supports dry_run preview; remote hooks stay skipped unless server started with --trust).",
-            r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Stack source"},"target_dir":{"type":"string","description":"Target directory to create"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variables"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional subdir override"},"manager":{"type":"string","description":"Optional package manager binary override"},"id":{"type":"string","description":"Custom applied entry id"},"force":{"type":"boolean","description":"Allow scaffolding into non-empty target_dir"},"dry_run":{"type":"boolean","description":"Preview files and commands without writing"},"no_hooks":{"type":"boolean","description":"Skip lifecycle hooks"},"no_install":{"type":"boolean","description":"Skip install commands"}}}"#,
-            false,
-            false,
-            false,
-        )?,
-        make_tool(
-            "zpkg_apply",
-            "Apply Composable Layer/Brick",
-            "Apply a composable layer or brick onto an existing project using replace/append/json_merge/skip_if_exists overlays.",
-            r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Layer or brick source"},"dir":{"type":"string","description":"Target project directory (default: .)"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variables"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional subdir override"},"manager":{"type":"string","description":"Optional package manager binary override"},"id":{"type":"string","description":"Custom applied entry id"},"force":{"type":"boolean","description":"Overwrite conflicting files"},"dry_run":{"type":"boolean","description":"Preview overlays without writing"},"no_hooks":{"type":"boolean","description":"Skip lifecycle hooks"},"no_install":{"type":"boolean","description":"Skip install commands"}}}"#,
-            false,
-            false,
-            false,
-        )?,
-        make_tool(
-            "zpkg_update",
-            "3-Way Merge Upstream Update",
-            "Perform a non-destructive Copier-style 3-way merge update against upstream stack templates.",
-            r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory (default: .)"},"id":{"type":"string","description":"Optional applied entry id (default: all)"},"ref":{"type":"string","description":"Optional upstream Git ref override"},"prerelease":{"type":"boolean","description":"Include prerelease SemVer tags"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variable overrides"},"conflict":{"type":"string","enum":["inline","rej","keep-local","take-upstream"],"description":"Conflict resolution strategy (default: inline)"},"force":{"type":"boolean","description":"Run post_update hooks even when conflicts remain"},"dry_run":{"type":"boolean","description":"Preview merge without writing"},"no_hooks":{"type":"boolean","description":"Skip post_update hooks"}}}"#,
-            false,
-            true,
-            false,
-        )?,
+        make_tool(ToolSpec {
+            name: "zpkg_doctor",
+            title: "Inspect zpkg Environment & Project Health",
+            description: "Run diagnostic checks on git, sh, blood, zpkg home/config, registered taps, local cache, project zpkg.json, and zdocs/.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Optional project directory to check (default: .)"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_list_stacks",
+            title: "List & Search Tap Stacks",
+            description: "List or fuzzy-search project stacks and composable layers across registered zpkg taps.",
+            schema_json: r#"{"type":"object","properties":{"tap":{"type":"string","description":"Filter by tap name"},"kind":{"type":"string","enum":["project","layer"],"description":"Filter by stack kind"},"category":{"type":"string","description":"Filter by category"},"query":{"type":"string","description":"Fuzzy search query"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_show_stack",
+            title: "Inspect Stack Metadata & Trust",
+            description: "Resolve and inspect a stack or layer source: metadata, composed layers, variables, files, installers, hooks, and per-source trust status.",
+            schema_json: r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Stack source (tap alias, local dir, Git shorthand, or Git URL)"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional repository subdir override"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_diff",
+            title: "Compute 3-Way Template Drift",
+            description: "Compute 3-way drift between local project files and upstream stack templates without modifying disk.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory containing zpkg.json (default: .)"},"id":{"type":"string","description":"Optional applied stack/layer id (default: all)"},"ref":{"type":"string","description":"Optional upstream Git ref override"},"prerelease":{"type":"boolean","description":"Include prerelease SemVer tags"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Optional template variable overrides"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: true,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_cache_list",
+            title: "List Local Cache Entries",
+            description: "List cached Git repositories and BLAKE3 base snapshots stored under ZPKG_HOME.",
+            schema_json: r#"{"type":"object","properties":{}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_context",
+            title: "Read Project Context Brief",
+            description: "Return merged project context from zpkg.json (applied stacks/layers, paths, commands, approved packages, notes) and available zdocs/ topic index.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory (default: .)"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_docs_list",
+            title: "List Project zdocs Topics",
+            description: "List composable stack knowledge topics under zdocs/ with titles, summaries, and tags.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory (default: .)"},"tag":{"type":"string","description":"Optional tag filter"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_docs_read",
+            title: "Read a Project zdocs Topic",
+            description: "Read the full markdown content of a single zdocs/ topic by id, path, or unique stem for progressive disclosure.",
+            schema_json: r#"{"type":"object","required":["topic"],"properties":{"topic":{"type":"string","description":"Topic id, relative path, or unique stem (e.g. architecture, packages/drizzle)"},"dir":{"type":"string","description":"Project directory (default: .)"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_docs_search",
+            title: "Search Project zdocs Knowledge",
+            description: "Fuzzy-search zdocs/ topic metadata and markdown content lines with 1-based line snippets.",
+            schema_json: r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"Search query"},"dir":{"type":"string","description":"Project directory (default: .)"}}}"#,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_new",
+            title: "Scaffold New Project",
+            description: "Scaffold a new project from a stack source (supports dry_run preview; hooks require server --trust).",
+            schema_json: r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Stack source"},"target_dir":{"type":"string","description":"Target directory to create"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variables"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional subdir override"},"manager":{"type":"string","description":"Optional package manager binary override"},"id":{"type":"string","description":"Custom applied entry id"},"force":{"type":"boolean","description":"Allow scaffolding into non-empty target_dir"},"dry_run":{"type":"boolean","description":"Preview files and commands without writing"},"no_hooks":{"type":"boolean","description":"Skip lifecycle hooks"},"no_install":{"type":"boolean","description":"Skip install commands"}}}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_apply",
+            title: "Apply Composable Layer/Brick",
+            description: "Apply a composable layer or brick onto an existing project using replace/append/json_merge/skip_if_exists overlays.",
+            schema_json: r#"{"type":"object","required":["source"],"properties":{"source":{"type":"string","description":"Layer or brick source"},"dir":{"type":"string","description":"Target project directory (default: .)"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variables"},"ref":{"type":"string","description":"Optional Git ref override"},"subdir":{"type":"string","description":"Optional subdir override"},"manager":{"type":"string","description":"Optional package manager binary override"},"id":{"type":"string","description":"Custom applied entry id"},"force":{"type":"boolean","description":"Overwrite conflicting files"},"dry_run":{"type":"boolean","description":"Preview overlays without writing"},"no_hooks":{"type":"boolean","description":"Skip lifecycle hooks"},"no_install":{"type":"boolean","description":"Skip install commands"}}}"#,
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+        })?,
+        make_tool(ToolSpec {
+            name: "zpkg_update",
+            title: "3-Way Merge Upstream Update",
+            description: "Perform a non-destructive Copier-style 3-way merge update against upstream stack templates.",
+            schema_json: r#"{"type":"object","properties":{"dir":{"type":"string","description":"Project directory (default: .)"},"id":{"type":"string","description":"Optional applied entry id (default: all)"},"ref":{"type":"string","description":"Optional upstream Git ref override"},"prerelease":{"type":"boolean","description":"Include prerelease SemVer tags"},"vars":{"type":"object","additionalProperties":{"type":"string"},"description":"Template variable overrides"},"conflict":{"type":"string","enum":["inline","rej","keep-local","take-upstream"],"description":"Conflict resolution strategy (default: inline)"},"force":{"type":"boolean","description":"Run post_update hooks even when conflicts remain"},"dry_run":{"type":"boolean","description":"Preview merge without writing"},"no_hooks":{"type":"boolean","description":"Skip post_update hooks"}}}"#,
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+        })?,
     ]
 
     let resources: Vec<mcp.Resource> = [
@@ -128,6 +264,20 @@ pub fn build_catalog() -> mcp.Catalog fails { zpkg.error.ZpkgError } {
             title: .Some("Registered Tap Stack Catalog"),
             description: .Some("Indexed stacks and composable layers across all registered zpkg taps."),
             mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "zpkg://context",
+            name: "context",
+            title: .Some("Project Context Brief"),
+            description: .Some("Merged stack context (paths, commands, approved packages, notes) and zdocs/ topic index for the workspace root."),
+            mime_type: .Some("application/json"),
+        },
+        mcp.Resource {
+            uri: "zpkg://zdocs",
+            name: "zdocs",
+            title: .Some("Project zdocs/ Knowledge Index"),
+            description: .Some("Compact Blood-style zdocs/INDEX.md markdown entrypoint for the workspace root."),
+            mime_type: .Some("text/markdown"),
         },
     ]
 
@@ -298,7 +448,7 @@ priv fn dispatch_tool_inner(
     opts: ServeOptions,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
     if name == "zpkg_doctor" {
-        let dir = arg_opt_str(args, "dir")? ?? "."
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
         let rep = zpkg.doctor.run_doctor(opts.home_opt, dir)
         return zpkg.doctor.encode_doctor_report_json(rep)
     }
@@ -386,7 +536,7 @@ priv fn dispatch_tool_inner(
 
     if name == "zpkg_diff" {
         let cfg = load_cfg_readonly(opts)?
-        let dir = arg_opt_str(args, "dir")? ?? "."
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
         let uopts = zpkg.drift.UpdateOptions {
             ref_override: arg_opt_str(args, "ref")?,
             prerelease: arg_bool(args, "prerelease", false)?,
@@ -436,6 +586,73 @@ priv fn dispatch_tool_inner(
         return w.finish()
     }
 
+    if name == "zpkg_context" {
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
+        let brief = zpkg.zdocs.build_context_brief(dir)?
+        return zpkg.zdocs.encode_context_brief_json(brief)
+    }
+
+    if name == "zpkg_docs_list" {
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
+        let tag_f = arg_opt_str(args, "tag")?
+        let (ddir, topics) = zpkg.zdocs.list_docs(dir, tag_f)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("docs_dir", ddir)
+            w.field_array("topics") { mut w =>
+                for t in topics {
+                    zpkg.zdocs.encode_doc_topic_json(mut w, t)
+                }
+            }
+        }
+        return w.finish()
+    }
+
+    if name == "zpkg_docs_read" {
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
+        let topic_q = arg_req_str(args, "topic")?
+        let (topic, content) = zpkg.zdocs.read_doc(dir, topic_q)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.key("topic")
+            zpkg.zdocs.encode_doc_topic_json(mut w, topic)
+            w.field_str("content", content)
+        }
+        return w.finish()
+    }
+
+    if name == "zpkg_docs_search" {
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
+        let query = arg_req_str(args, "query")?
+        let (ddir, hits) = zpkg.zdocs.search_docs(dir, query)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("docs_dir", ddir)
+            w.field_str("query", query)
+            w.field_array("hits") { mut w =>
+                for h in hits {
+                    w.object { mut w =>
+                        w.key("topic")
+                        zpkg.zdocs.encode_doc_topic_json(mut w, h.topic)
+                        w.field_i64("score", h.score)
+                        w.field_array("matches") { mut w =>
+                            for m in h.matches {
+                                w.object { mut w =>
+                                    w.field_u64("line", m.line)
+                                    w.field_str("text", m.text)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+
     if name == "zpkg_new" {
         let dry_run = arg_bool(args, "dry_run", false)?
         if opts.read_only && !dry_run {
@@ -462,7 +679,27 @@ priv fn dispatch_tool_inner(
             offline: opts.offline,
             json_mode: true,
         }
-        let target_dir = arg_opt_str(args, "target_dir")?
+        let raw_target_opt = arg_opt_str(args, "target_dir")?
+        let target_dir: Option<str> = if opts.root_dir is .Some(_) {
+            if raw_target_opt is .Some(td) {
+                .Some(resolve_jailed_dir(.Some(td), opts.root_dir)?)
+            } else {
+                // Default target_dir inside --root using custom_id or stack manifest name (validated contained)
+                let default_name = if sopts.custom_id is .Some(cid) {
+                    cid.clone()
+                } else {
+                    let home_env = std.sys.Env.var("HOME")
+                    let pspec = zpkg.source_parse.parse_source(src, sopts.ref_override, sopts.subdir_override, home_env)?
+                    let pres = zpkg.source.resolve_source(pspec, cfg, opts.offline)?
+                    let pman = zpkg.layers.load_stack_manifest(pres.stack_dir)?
+                    pman.name.clone()
+                }
+                let safe_name = zpkg.source_parse.validate_contained_relpath(default_name, false, "default target_dir")?
+                .Some(resolve_jailed_dir(.Some(safe_name), opts.root_dir)?)
+            }
+        } else {
+            raw_target_opt
+        }
         provide { std.sys.Stdio.Null } {
             let rep = zpkg.scaffold.run_new(.Some(src), target_dir, sopts, cfg)?
             return encode_scaffold_report_compact(rep)
@@ -478,7 +715,7 @@ priv fn dispatch_tool_inner(
         }
         let cfg = if opts.read_only || dry_run { load_cfg_readonly(opts)? } else { load_cfg_writable(opts)? }
         let src = arg_req_str(args, "source")?
-        let proj_dir = arg_opt_str(args, "dir")? ?? "."
+        let proj_dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
         let sopts = zpkg.scaffold.ScaffoldOptions {
             ref_override: arg_opt_str(args, "ref")?,
             subdir_override: arg_opt_str(args, "subdir")?,
@@ -509,7 +746,7 @@ priv fn dispatch_tool_inner(
             }
         }
         let cfg = if opts.read_only || dry_run { load_cfg_readonly(opts)? } else { load_cfg_writable(opts)? }
-        let dir = arg_opt_str(args, "dir")? ?? "."
+        let dir = resolve_jailed_dir(arg_opt_str(args, "dir")?, opts.root_dir)?
         let conflict_s = arg_opt_str(args, "conflict")? ?? "inline"
         let conflict = zpkg.drift.parse_conflict_mode(conflict_s)?
         let uopts = zpkg.drift.UpdateOptions {
@@ -584,15 +821,18 @@ priv fn handle_tool_call(
 priv fn read_resource_text(
     uri: str,
     opts: ServeOptions,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { zpkg.error.ZpkgError } {
-    let cfg = load_cfg_readonly(opts)?
+) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } fails { zpkg.error.ZpkgError } {
     if uri == "zpkg://config" {
+        let cfg = load_cfg_readonly(opts)?
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_str("home_dir", cfg.home_dir)
             w.field_bool("default_trust", cfg.default_trust)
             w.field_bool("read_only_server", opts.read_only)
             w.field_bool("offline", opts.offline)
+            if opts.root_dir is .Some(r) {
+                w.field_str("root_dir", r)
+            }
             w.field_array("taps") { mut w =>
                 for t in cfg.taps {
                     w.object { mut w =>
@@ -603,9 +843,10 @@ priv fn read_resource_text(
                 }
             }
         }
-        return .Some(w.finish())
+        return .Some(("application/json", w.finish()))
     }
     if uri == "zpkg://taps" {
+        let cfg = load_cfg_readonly(opts)?
         let hits = zpkg.tap.list_stacks(cfg, .None, .None, .None, .None)?
         let w = std.json.Writer.new()
         w.object { mut w =>
@@ -621,7 +862,37 @@ priv fn read_resource_text(
                 }
             }
         }
-        return .Some(w.finish())
+        return .Some(("application/json", w.finish()))
+    }
+    if uri == "zpkg://context" {
+        let dir = resolve_jailed_dir(.None, opts.root_dir)?
+        let brief = zpkg.zdocs.build_context_brief(dir)?
+        return .Some(("application/json", zpkg.zdocs.encode_context_brief_json(brief)))
+    }
+    if uri == "zpkg://zdocs" {
+        let dir = resolve_jailed_dir(.None, opts.root_dir)?
+        let brief = zpkg.zdocs.build_context_brief(dir)?
+        let idx_path = std.path.join(std.path.join(dir, brief.docs_dir), "INDEX.md")
+        match try std.sys.Fs.lstat(idx_path) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: idx_path }
+                }
+                if st.kind == std.sys.FileKind.File {
+                    let bytes = std.sys.Fs.read(idx_path) catch { e => fail zpkg.error.io_err("read '$idx_path'", e) }
+                    let txt = std.text.from_utf8(bytes) catch {
+                        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: idx_path, msg: "INDEX.md is not valid UTF-8" }
+                    }
+                    return .Some(("text/markdown", txt))
+                }
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.NotFound {
+                    fail zpkg.error.io_err("lstat '$idx_path'", e)
+                }
+            }
+        }
+        return .Some(("text/markdown", zpkg.zdocs.render_docs_index_markdown(brief, .None)))
     }
     .None
 }
@@ -630,6 +901,15 @@ pub fn serve_stdio(
     opts: ServeOptions,
     server_version: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if opts.root_dir is .Some(_) {
+        match try resolve_jailed_dir(.None, opts.root_dir) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("zpkg serve invalid --root: ${e.message()}")
+                return 1u8
+            }
+        }
+    }
     let catalog = build_catalog() catch {
         e => {
             std.sys.Stdio.eprintln("zpkg serve failed to build MCP catalog: ${e.message()}")
@@ -638,7 +918,7 @@ pub fn serve_stdio(
     }
     let cfg = mcp.Session.Config {
         server: mcp.Implementation { name: "zpkg", version: server_version.clone() },
-        instructions: .Some("Use zpkg tools to inspect registered stack taps, preview or scaffold composable projects, check 3-way template drift, and run environment diagnostics."),
+        instructions: .Some("Use zpkg tools to inspect project context and zdocs/ knowledge on demand, browse stack taps, scaffold or compose projects, check 3-way drift, and run diagnostics."),
     }
     let session = mcp.Session.new(move cfg, move catalog) catch {
         e => {
@@ -667,10 +947,10 @@ pub fn serve_stdio(
                 let id = request.id
                 let uri = request.uri.clone()
                 match try read_resource_text(uri, opts) {
-                    .Ok(.Some(txt)) => {
+                    .Ok(.Some((mime, txt))) => {
                         let _ = session.reply_resource_contents(
                             id,
-                            [mcp.Resource.Contents.Text { uri, mime_type: .Some("application/json"), text: move txt }],
+                            [mcp.Resource.Contents.Text { uri, mime_type: .Some(mime), text: move txt }],
                         )
                     }
                     .Ok(.None) => {

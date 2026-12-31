@@ -286,3 +286,112 @@ test "mcp read_only mode does not write config.toml, blocks apply/update, and re
         assert bad_res.is_error()
     }
 }
+
+test "mcp exposes zpkg_context, zpkg_docs_list, zpkg_docs_read, zpkg_docs_search and context/zdocs resources" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_docs_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let stack = tmp.join("starter")?
+        let _ = zpkg.scaffold.run_init_stack("starter", zpkg.manifest.StackKind.Project, stack)?
+        let proj = tmp.join("proj")?
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        let _ = zpkg.scaffold.run_new(.Some(stack), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        let reqs = init_reqs()
+        reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"zpkg_context","arguments":{}}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"zpkg_docs_list","arguments":{}}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"zpkg_docs_read","arguments":{"topic":"conventions"}}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"zpkg_docs_search","arguments":{"query":"Pitfalls"}}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"zpkg://context"}}"#)
+        reqs.push(r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"zpkg://zdocs"}}"#)
+
+        let (code, resps) = run_mcp_session(
+            ServeOptions { read_only: true, home_opt: .Some(home), root_dir: .Some(proj) },
+            reqs,
+        )?
+        assert code == 0u8
+        assert resps.len() == 9
+        let tlist = resps[1].encode()
+        assert tlist.contains("zpkg_context")
+        assert tlist.contains("zpkg_docs_list")
+        assert tlist.contains("zpkg_docs_read")
+        assert tlist.contains("zpkg_docs_search")
+        let rlist = resps[2].encode()
+        assert rlist.contains("zpkg://context")
+        assert rlist.contains("zpkg://zdocs")
+        assert !resps[3].encode().contains("\"isError\":true")
+        assert resps[3].encode().contains("starter")
+        assert !resps[4].encode().contains("\"isError\":true")
+        assert resps[4].encode().contains("architecture")
+        assert !resps[5].encode().contains("\"isError\":true")
+        assert resps[5].encode().contains("Write This / Not That")
+        assert !resps[6].encode().contains("\"isError\":true")
+        assert resps[6].encode().contains("conventions")
+        assert resps[7].encode().contains("starter")
+        assert resps[8].encode().contains("Project Knowledge Index")
+    }
+}
+
+test "mcp --root workspace jail allows paths inside root and blocks parent traversal, absolute escapes, and symlink escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_jail_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let root = tmp.join("workspace")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(outside)?
+        wmcp(std.path.join(outside, "zdocs/secret.md"), "# Secret\n")?
+        std.sys.Fs.symlink(outside, std.path.join(root, "link_out"))?
+
+        // Stack source lives outside root (like a tap/cache) and scaffolds INTO root
+        let stack = tmp.join("my_stack")?
+        wmcp(std.path.join(stack, "stack.toml"), "name = \"appbox\"\nversion = \"0.1.0\"\n")?
+        wmcp(std.path.join(stack, "template/hello.txt"), "ok\n")?
+
+        let reqs = init_reqs()
+        // Allowed: relative nested non-existent target inside root
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$stack\",\"target_dir\":\"sub/app\"}}}")
+        // Allowed: omitted target_dir defaults inside root (root/appbox)
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$stack\"}}}")
+        // Blocked: parent traversal
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$stack\",\"target_dir\":\"../escape_app\"}}}")
+        // Blocked: absolute path outside root
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$stack\",\"target_dir\":\"$outside/abs_app\"}}}")
+        // Blocked: symlink escape inside root
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$stack\",\"target_dir\":\"link_out/sym_app\"}}}")
+        // Blocked: read tool via symlink escape
+        reqs.push(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"zpkg_docs_read","arguments":{"dir":"link_out","topic":"secret"}}}"#)
+
+        let (code, resps) = run_mcp_session(
+            ServeOptions { read_only: false, trust: false, home_opt: .Some(home.clone()), root_dir: .Some(root.clone()) },
+            reqs,
+        )?
+        assert code == 0u8
+        assert resps.len() == 7
+        assert !resps[1].encode().contains("\"isError\":true")
+        assert std.sys.Fs.exists(std.path.join(root, "sub/app/hello.txt"))?
+        assert !resps[2].encode().contains("\"isError\":true")
+        assert std.sys.Fs.exists(std.path.join(root, "appbox/hello.txt"))?
+        assert resps[3].encode().contains("\"isError\":true")
+        assert !std.sys.Fs.exists(tmp.join("escape_app")?)?
+        assert resps[4].encode().contains("\"isError\":true")
+        assert !std.sys.Fs.exists(std.path.join(outside, "abs_app"))?
+        assert resps[5].encode().contains("\"isError\":true")
+        assert !std.sys.Fs.exists(std.path.join(outside, "sym_app"))?
+        assert resps[6].encode().contains("\"isError\":true")
+
+        // Nonexistent --root fails immediately at serve_stdio startup
+        let bad_root = tmp.join("no_such_root")?
+        let (bad_code, _) = run_mcp_session(
+            ServeOptions { read_only: true, home_opt: .Some(home), root_dir: .Some(bad_root) },
+            init_reqs(),
+        )?
+        assert bad_code == 1u8
+    }
+}
