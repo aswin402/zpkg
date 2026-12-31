@@ -4,6 +4,36 @@ All notable changes to **zpkg** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.2.0] - 2026-12-31
+
+Adds native environment and project diagnostics (`zpkg doctor`), a native Blood stdio MCP server (`zpkg serve`), and an interactive fuzzy TUI stack picker (`pkg/tui`), while tightening trust and read-only guarantees across all entrypoints.
+
+### Added
+
+- **Environment & Project Diagnostics (`zpkg doctor`)**
+  - Diagnoses host toolchain binaries (`git`, `sh`, `blood`) using bounded 5-second executable probes, verifying that tools on `PATH` execute cleanly rather than merely existing.
+  - Inspects `ZPKG_HOME` / `config.toml` without mutating uninitialized homes, validates all registered taps and `catalog.toml` manifests, summarizes cached Git repos and BLAKE3 snapshots, and checks `./zpkg.json` locks, base snapshots, and tracked files.
+  - Supports both human-readable reports and structured `--json` output with accurate exit codes (`0` healthy/warnings, `1` failures).
+- **Native Blood MCP Stdio Server (`zpkg serve`)**
+  - Built directly on Blood `v0.0.24`'s `pkg/mcp` and `pkg/mcp.stdio` (zero C sources, zero `.Net` capability), isolating inner command output via `std.sys.Stdio.Null` so `stdout` carries strictly valid JSON-RPC frames.
+  - Exposes 8 MCP tools (`zpkg_doctor`, `zpkg_list_stacks`, `zpkg_show_stack`, `zpkg_diff`, `zpkg_cache_list`, `zpkg_new`, `zpkg_apply`, `zpkg_update`) and 2 static resources (`zpkg://config`, `zpkg://taps`).
+  - Supports `--read-only` (blocking live `new`/`apply`/`update` writes while permitting `dry_run: true`) and operator-only `--trust`.
+- **Interactive Fuzzy TUI Stack Picker (`pkg/tui`)**
+  - Full-screen terminal fuzzy stack picker built on Blood's `pkg/tui`, `pkg/terminal`, and `pkg/fuzzy`, wired into `zpkg list -i/--interactive` and interactive `zpkg new` when stdin and stdout are TTYs (`TERM != "dumb"`).
+  - Supports live fuzzy ranking, UTF-8 query editing and backspace, `Ctrl+N`/`Ctrl+P`/arrow navigation, `Ctrl+U` query clearing, viewport scrolling, dynamic terminal resize clamping, and `Esc`/`Ctrl+C` cancellation.
+  - Tested deterministically offline via `tui.TestApp`.
+
+### Security
+
+- **Operator-Only MCP Trust Boundary**: Added `require_explicit_trust` enforcement on scaffolding and update pipelines in MCP mode so `zpkg serve` without `--trust` never auto-trusts local directories or cached Git trees — closing 2-step remote-to-local and cache-reuse hook execution bypasses.
+- **Strict Read-Only Config Loading**: Added `zpkg.config.load_readonly` so `zpkg serve --read-only`, `zpkg doctor`, and read-only MCP tools/resources never create `ZPKG_HOME` or write `config.toml` on disk.
+- **Strict MCP Input Validation**: Verified that decoded MCP tool arguments are JSON objects before dispatch, rejecting array/scalar payloads with structured tool errors and returning JSON-RPC `-32002` (`resource_not_found`) on unknown resource URIs.
+- **Terminal Escape Neutralization**: Routed all untrusted tap/stack text in the TUI picker through `v.text_untrusted`, preventing ANSI/OSC terminal escape injection from third-party catalogs.
+
+### Verification
+
+- 93 offline unit, integration, security regression, MCP stdio, TUI `TestApp`, and end-to-end CLI tests passing (`blood test`), clean `blood check`, zero `blood lint` warnings, and verified native binary build (`blood build zpkg.main -o ./zpkg`).
+
 ## [v0.0.1] - 2026-12-31
 
 Initial native Blood (`v0.0.24`) release of **zpkg** — a zero-hardcoded, directory-based composable project scaffolder and Copier-style 3-way merge drift engine.

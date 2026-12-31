@@ -24,7 +24,7 @@
 
 > *Templates should not rot the second you generate a project — and a scaffolder should never bake someone else's stacks, registries, or package managers into its binary.*
 
-**zpkg** is a native **Blood (`v0.0.24`)** composable project scaffolder and Copier-style 3-way merge drift engine. Every stack and reusable layer lives purely as data (`stack.toml` + `template/`) in local folders or decentralized Git taps, composes into a deterministic virtual file tree, and upgrades live projects non-destructively via 3-way line, JSON, and append merges.
+**zpkg** is a native **Blood (`v0.0.24`)** composable project scaffolder, Copier-style 3-way merge drift engine, and native stdio MCP server. Every stack and reusable layer lives purely as data (`stack.toml` + `template/`) in local folders or decentralized Git taps, composes into a deterministic virtual file tree, offers a live terminal fuzzy TUI stack picker, and upgrades live projects non-destructively via 3-way line, JSON, and append merges.
 
 ---
 
@@ -47,8 +47,8 @@
       <p>Track applied stacks in <code>zpkg.json</code> with BLAKE3 base snapshots and Git revisions. Run <code>zpkg diff --exit-code</code> in CI and <code>zpkg update</code> to 3-way merge upstream improvements without clobbering local edits.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Defense-in-Depth Trust &amp; Native Speed</h3>
-      <p>Compiled natively in Blood with a minimal capability set. Hooks receive variables strictly via <code>ZPKG_VAR_*</code> environment variables, remote sources stay untrusted by default, and symlinks, path traversal, and Git flag injection are blocked.</p>
+      <h3>Native MCP Server, TUI Picker &amp; Defense-in-Depth</h3>
+      <p>Ships with a native <code>pkg/mcp</code> stdio server (<code>zpkg serve</code>), a live <code>pkg/tui</code> fuzzy stack picker (<code>zpkg list -i</code>), and <code>zpkg doctor</code>. Compiled natively in Blood with operator-only MCP trust, <code>ZPKG_VAR_*</code> env-only hooks, and terminal escape sanitization.</p>
     </td>
   </tr>
 </table>
@@ -72,7 +72,8 @@ git clone https://github.com/aswin402/zpkg.git
 cd zpkg
 blood build zpkg.main -o ./zpkg
 
-# Create your first stack, inspect it, and scaffold a project
+# Verify environment health, create your first stack, inspect it, and scaffold a project
+./zpkg doctor
 ./zpkg init-stack starter
 ./zpkg show ./starter
 ./zpkg new ./starter ./demo-app --yes
@@ -86,12 +87,12 @@ Now edit a file in `./demo-app`, edit `./starter/template/README.md`, and watch 
 ```
 
 > [!TIP]
-> Register any Git repository containing a `catalog.toml` as a tap via `./zpkg tap add <name> <source>`, then search it with `./zpkg list --query <text>`.
+> Register any Git repository containing a `catalog.toml` as a tap via `./zpkg tap add <name> <source>`, then browse interactively with `./zpkg list -i` (fuzzy TUI picker) or search non-interactively with `./zpkg list --query <text>`.
 
 ### For AI Coding Agents & LLMs
 
 > [!NOTE]
-> **Agent Entrypoint:** Before modifying this repository, read [`package.blood`](./package.blood) (capabilities & Blood dependencies), [`docs/superpowers/specs/2026-12-31-zpkg-v1-design.md`](./docs/superpowers/specs/2026-12-31-zpkg-v1-design.md) (binding v1 design spec), and [`CHANGELOG.md`](./CHANGELOG.md).
+> **Agent Entrypoint:** Before modifying this repository, read [`package.blood`](./package.blood) (capabilities & Blood dependencies), [`docs/superpowers/specs/2026-12-31-zpkg-v1-design.md`](./docs/superpowers/specs/2026-12-31-zpkg-v1-design.md) (v1 core spec), [`docs/superpowers/specs/2026-12-31-zpkg-v0.2.0-design.md`](./docs/superpowers/specs/2026-12-31-zpkg-v0.2.0-design.md) (`v0.2.0` doctor/MCP/TUI spec), and [`CHANGELOG.md`](./CHANGELOG.md).
 
 **One-Line Setup Prompt** *(paste into Claude Code, Antigravity, or Cursor)*:
 
@@ -99,9 +100,23 @@ Now edit a file in `./demo-app`, edit `./starter/template/README.md`, and watch 
 Inspect zpkg via package.blood and src/, run `blood test && blood check && blood lint && blood build zpkg.main -o ./zpkg`, and keep every change zero-hardcoded with offline TDD tests.
 ```
 
-**Structured JSON Automation** *(supported across all 9 subcommands)*:
+**Native MCP Server Configuration (`zpkg serve`)** *(connect any MCP client over stdio; drop `--read-only` to enable live scaffolding/updates)*:
+
+```json
+{
+  "mcpServers": {
+    "zpkg": {
+      "command": "/path/to/zpkg",
+      "args": ["serve", "--read-only"]
+    }
+  }
+}
+```
+
+**Structured JSON Automation** *(supported across all CLI subcommands)*:
 
 ```sh
+./zpkg --json doctor
 ./zpkg --json show ./starter
 ./zpkg --json new ./starter ./demo-app --var project_name=demo --yes --dry-run
 ./zpkg --json diff --dir ./demo-app --exit-code
@@ -114,17 +129,19 @@ Inspect zpkg via package.blood and src/, run `blood test && blood check && blood
 
 ```mermaid
 flowchart LR
-    A["CLI & Source Specifier<br/>local | git | gh:/gl:/cb: | tap"] --> B["Source Resolver & Tap Catalog<br/>git bare cache + trust tag"]
+    A["CLI, Fuzzy TUI & MCP Stdio<br/>cli_args | pkg/tui | pkg/mcp"] --> B["Source Resolver & Tap Catalog<br/>git bare cache + trust tag"]
     B --> C["Layer DAG & Template Engine<br/>topological sort + filters + overlays"]
-    C --> D["Scaffold / Apply / 3-Way Drift<br/>pkg/diff + JSON/append merge"]
+    C --> D["Scaffold / Apply / 3-Way Drift / Doctor<br/>pkg/diff + JSON/append merge + probes"]
     D --> E[("Atomic Disk Output<br/>project files + zpkg.json + BLAKE3 snapshots")]
 ```
 
 | Stage | Module | Strategy |
 | :--- | :---: | :--- |
+| CLI, MCP & TUI Surfaces | `src/cli_args.blood`, `src/mcp_server.blood`, `src/tui_picker.blood` | Typed CLI spec, `pkg/mcp.stdio` server (`Stdio.Null` inner isolation), `pkg/tui` fuzzy picker with `text_untrusted` |
+| Diagnostics (`doctor`) | `src/doctor.blood` | Read-only home/tap/cache/`zpkg.json` inspection, bounded 5-second executable probes for `git`/`sh`/`blood` |
 | Source & Tap Resolution | `src/source_parse.blood`, `src/source.blood`, `src/tap.blood` | Strict scheme allowlist, immutable per-commit Git trees, fuzzy catalog search (`pkg/fuzzy`) |
 | Template & Layer DAG | `src/template.blood`, `src/glob.blood`, `src/layers.blood` | Native lexer/AST with 1-based line diagnostics, diamond dedup, symlink-rejecting walk, in-memory overlays |
-| Scaffolding & Hooks | `src/scaffold.blood` | Atomic writes, POSIX `+x` preservation, per-source trust gating, env-only `ZPKG_VAR_*` shell execution |
+| Scaffolding & Hooks | `src/scaffold.blood` | Atomic writes, POSIX `+x` preservation, per-source & explicit MCP trust gating, env-only `ZPKG_VAR_*` execution |
 | 3-Way Merge Drift | `src/drift.blood`, `src/digest.blood` | `pkg/diff` 3-way line merge, semantic 3-way JSON & line-delta append merges, cross-machine Git rev fallback |
 
 ---
@@ -132,13 +149,14 @@ flowchart LR
 ## Configuration & Secrets Contract
 
 > [!CAUTION]
-> Never pass secrets via untrusted remote hooks or commit credentials into `stack.toml` or `zpkg.json`. Remote stacks, remote composed layers, and external URLs inside trusted taps stay untrusted by default until explicitly approved interactively or via `--trust`. Template variables are passed to hooks strictly through `ZPKG_VAR_*` environment variables and are never shell-interpolated.
+> Never pass secrets via untrusted remote hooks or commit credentials into `stack.toml` or `zpkg.json`. Remote stacks, remote composed layers, and external URLs inside trusted taps stay untrusted by default until explicitly approved interactively or via `--trust`. In `zpkg serve` (MCP mode), hook and installer execution requires the operator to start the server with `--trust` explicitly — tool arguments cannot escalate trust, and local/cached sources are never auto-trusted without `--trust`. Template variables are passed to hooks strictly through `ZPKG_VAR_*` environment variables and are never shell-interpolated.
 
 | Environment Variable | Type | Default | Sensitive | Validation / Notes |
 | :--- | :---: | :--- | :---: | :--- |
 | `ZPKG_HOME` | `Path` | `~/.zpkg` | No | Overridden by `--home <PATH>`; stores `config.toml`, `taps/`, and `cache/` |
 | `HOME` / `USERPROFILE` | `Path` | OS user home | No | Used to expand `~/` sources and default `~/.zpkg` when `ZPKG_HOME` is unset |
-| `PATH` | `PathList` | Inherited | No | Searched (following symlinks, requiring `+x`) to resolve `[[install]].candidates` |
+| `PATH` | `PathList` | Inherited | No | Searched (requiring `+x`) to resolve `[[install]].candidates` and `zpkg doctor` tool probes |
+| `TERM` | `String` | Inherited | No | Setting `TERM=dumb` disables the full-screen `pkg/tui` picker (falls back to non-TUI flow) |
 | `ZPKG_TARGET_DIR` | `Path` | Project dir | No | Injected automatically into hook and installer child processes |
 | `ZPKG_PHASE` | `Enum` | Hook phase | No | Injected as `pre_create`, `post_create`, `pre_apply`, `post_apply`, `post_update`, or `install` |
 | `ZPKG_STACK_NAME` | `String` | Stack name | No | Injected automatically from the resolved stack's `stack.toml` |
@@ -159,15 +177,38 @@ Global flags (accepted before or after any subcommand): `--json`, `--offline`, `
 | :--- | :--- |
 | `zpkg new [SOURCE] [TARGET_DIR]` | Scaffold a new project from any stack source (supports `--var`, `--ref`, `--subdir`, `--manager`, `--id`, `--force`, `--trust`, `--no-hooks`, `--no-install`, `--dry-run`, `--yes`) |
 | `zpkg apply <SOURCE>` | Overlay a composable layer/brick onto an existing project (`--dir`, `--id`, `--var`, `--force`, `--trust`, `--dry-run`, `--yes`) |
-| `zpkg list` | List and fuzzy-search stacks across registered taps (`--tap`, `--kind`, `--category`, `--query`) |
+| `zpkg list` | List and fuzzy-search stacks across registered taps (`--tap`, `--kind`, `--category`, `--query`, `-i`/`--interactive` TUI picker) |
 | `zpkg show <SOURCE>` | Inspect stack metadata, layers, variables, planned files, installers, hooks, and trust status |
 | `zpkg diff [ID]` | Show 3-way drift against upstream templates (`--dir`, `--ref`, `--prerelease`, `--var`, `--exit-code`) |
 | `zpkg update [ID]` | Non-destructive 3-way merge upgrade (`--dir`, `--ref`, `--prerelease`, `--var`, `--conflict inline\|rej\|keep-local\|take-upstream`, `--force`, `--dry-run`, `--trust`, `--no-hooks`, `--yes`) |
 | `zpkg init-stack <NAME>` | Generate a starter `stack.toml` and `template/` directory (`--kind project\|layer`, `--dir`) |
 | `zpkg tap add\|list\|update\|remove` | Manage decentralized Git or local stack catalogs (`--trusted` on `add`) |
 | `zpkg cache list\|clean` | Inspect or prune cached Git repos and BLAKE3 base snapshots (`--repos`, `--snapshots`, `--all`, `--force`, `--dir`) |
+| `zpkg doctor` | Diagnose `git`/`sh`/`blood`, `ZPKG_HOME`/`config.toml`, taps, cache, and project `zpkg.json` health (`--dir`) |
+| `zpkg serve` | Run the native Blood MCP server over stdio (`--read-only`, `--trust`, global `--offline` / `--home`) |
 
-**Exit Codes:** `0` success &middot; `1` error or usage failure &middot; `2` `zpkg diff --exit-code` detected drift &middot; `3` `zpkg update` completed with unresolved conflicts.
+**Exit Codes:** `0` success &middot; `1` error, diagnostic failure, or usage failure &middot; `2` `zpkg diff --exit-code` detected drift &middot; `3` `zpkg update` completed with unresolved conflicts.
+
+</details>
+
+<details>
+<summary><strong>Native MCP Tools &amp; Resources Reference</strong></summary>
+<br />
+
+Start with `zpkg serve` (or `zpkg serve --read-only` to disallow live writes while keeping `dry_run: true` plans available).
+
+| Primitive | Name / URI | Mode | Purpose |
+| :--- | :--- | :---: | :--- |
+| Tool | `zpkg_doctor` | Read-only | Run environment, tap, cache, and `zpkg.json` diagnostics for `dir` |
+| Tool | `zpkg_list_stacks` | Read-only | List or fuzzy-filter stacks across registered taps (`tap`, `kind`, `category`, `query`) |
+| Tool | `zpkg_show_stack` | Read-only | Inspect a stack's manifest, layers, variables, files, installers, and hooks |
+| Tool | `zpkg_diff` | Read-only | Compute 3-way upstream drift for a project directory (`dir`, `id`, `ref`, `prerelease`, `vars`) |
+| Tool | `zpkg_cache_list` | Read-only | List cached Git repositories and BLAKE3 base snapshots |
+| Tool | `zpkg_new` | Mutating (`dry_run` supported) | Scaffold a project from `source` into `target_dir` |
+| Tool | `zpkg_apply` | Mutating (`dry_run` supported) | Apply a composable layer/brick onto an existing `dir` |
+| Tool | `zpkg_update` | Mutating (`dry_run` supported) | Perform a 3-way merge upgrade on an existing `dir` |
+| Resource | `zpkg://config` | Read-only | Read current `config.toml` settings without mutating disk |
+| Resource | `zpkg://taps` | Read-only | Read registered tap metadata and indexed stack listings |
 
 </details>
 
@@ -268,8 +309,8 @@ source = "./stacks/blood-cli"
 See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 
 - [x] `v0.0.1` — Native Blood zero-hardcoded scaffolder, layer DAG, decentralized Git taps, template engine, trust-gated hooks, 3-way drift/update engine, `--json` CLI, and 75 offline tests
-- [ ] `v0.1.0` — Starter community tap, CI release builds, and minor UX polish
-- [ ] `v0.2.0` — AI/Agent extensions (`zpkg skill`, `zpkg map`, `zpkg pack`, `zpkg sync --watch`, native `pkg/mcp` server, `zpkg doctor`)
+- [x] `v0.2.0` — Environment & project diagnostics (`zpkg doctor`), native Blood `pkg/mcp` stdio server (`zpkg serve`), interactive `pkg/tui` fuzzy stack picker (`zpkg list -i` / `zpkg new`), operator-only MCP trust hardening, and 93 offline tests
+- [ ] `v0.3.0` — Starter community tap catalog, GitHub Actions cross-platform release builds, MCP workspace root jails (`--root`), and AI skill/doc sync (`zpkg skill`, `zpkg map`, `zpkg sync --watch`)
 
 **Contributing:** Fork the repo, create a feature branch (`feat/your-change`), add offline tests, verify `blood test && blood check && blood lint`, and open a pull request.
 
@@ -280,10 +321,10 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 <div align="center">
 
 [![Blood](https://img.shields.io/badge/Blood_v0.0.24-0d090a?style=for-the-badge&logoColor=ff2414)](https://github.com/anomalyco/blood)
-[![BLAKE3](https://img.shields.io/badge/BLAKE3-0d090a?style=for-the-badge&logoColor=ff8c42)](https://github.com/aswin402/zpkg)
-[![TOML](https://img.shields.io/badge/TOML-0d090a?style=for-the-badge&logoColor=ffd07b)](https://toml.io/)
+[![MCP](https://img.shields.io/badge/MCP_Stdio-0d090a?style=for-the-badge&logoColor=ff8c42)](https://modelcontextprotocol.io/)
+[![BLAKE3](https://img.shields.io/badge/BLAKE3-0d090a?style=for-the-badge&logoColor=ffd07b)](https://github.com/aswin402/zpkg)
 [![Git](https://img.shields.io/badge/Git-0d090a?style=for-the-badge&logo=git&logoColor=5ee6b0)](https://git-scm.com/)
-[![JSON](https://img.shields.io/badge/JSON-0d090a?style=for-the-badge&logo=json&logoColor=78dcff)](https://www.json.org/)
+[![TOML](https://img.shields.io/badge/TOML-0d090a?style=for-the-badge&logoColor=78dcff)](https://toml.io/)
 
 <br />
 
@@ -299,11 +340,11 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 </div>
 
 <!-- MARKDOWN LINKS & IMAGES -->
-[release-shield]: https://img.shields.io/badge/RELEASE-v0.0.1-ff2414?style=for-the-badge&labelColor=0d090a
+[release-shield]: https://img.shields.io/badge/RELEASE-v0.2.0-ff2414?style=for-the-badge&labelColor=0d090a
 [release-url]: https://github.com/aswin402/zpkg/releases
 [blood-shield]: https://img.shields.io/badge/BLOOD-v0.0.24-ff8c42?style=for-the-badge&labelColor=0d090a
 [quickstart-url]: #quick-start
-[tests-shield]: https://img.shields.io/badge/TESTS-75_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
+[tests-shield]: https://img.shields.io/badge/TESTS-93_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
 [changelog-url]: ./CHANGELOG.md
 [stars-shield]: https://img.shields.io/github/stars/aswin402/zpkg?style=for-the-badge&labelColor=0d090a&color=ffd07b
 [stars-url]: https://github.com/aswin402/zpkg/stargazers
