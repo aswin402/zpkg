@@ -37,8 +37,8 @@
       <p>No built-in templates, no central registry lock-in, and no hardcoded language installer chains. Point <code>zpkg</code> at any local directory, Git URL, <code>gh:</code>/<code>gl:</code>/<code>cb:</code> shorthand, or decentralized Git tap catalog.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>Composable Layer DAG, Overlays &amp; <code>zdocs/</code></h3>
-      <p>Compose stacks from reusable <code>[[layers]]</code> with diamond dedup, cycle detection, virtual overlays (<code>replace</code>, <code>append</code>, <code>json_merge</code>, <code>skip_if_exists</code>), merged <code>[context]</code> briefs, and Blood-style <code>zdocs/</code> guides with auto-synced <code>zdocs/INDEX.md</code>.</p>
+      <h3>Composable Layer DAG, Contracts &amp; <code>zdocs/</code></h3>
+      <p>Compose stacks from reusable <code>[[layers]]</code> with diamond dedup, cycle detection, <code>min_zpkg_version</code>/<code>provides</code>/<code>requires</code>/<code>conflicts</code> contracts, virtual overlays (<code>replace</code>, <code>append</code>, <code>json_merge</code>, <code>skip_if_exists</code>), merged <code>[context]</code> briefs, and Blood-style <code>zdocs/</code> guides.</p>
     </td>
   </tr>
   <tr>
@@ -100,7 +100,7 @@ zpkg update --dir ./demo-app --yes
 ```
 
 > [!TIP]
-> Pin a specific release or custom directory with `ZPKG_VERSION=v0.4.0 ZPKG_INSTALL_DIR=~/.local/bin curl -fsSL https://raw.githubusercontent.com/aswin402/zpkg/main/install.sh | sh`. Nothing is hardcoded in `zpkg` — remove, fork, or mix your own private/team taps freely.
+> Pin a specific release or custom directory with `ZPKG_VERSION=v0.5.0 ZPKG_INSTALL_DIR=~/.local/bin curl -fsSL https://raw.githubusercontent.com/aswin402/zpkg/main/install.sh | sh`. Pass reproducible answers from CI or config files with `--vars-file answers.toml` (or `.json`) and override individual keys with `-v key=value`. Nothing is hardcoded in `zpkg` — remove, fork, or mix your own private/team taps freely.
 
 ### For AI Coding Agents & LLMs
 
@@ -140,6 +140,41 @@ Inspect zpkg via package.blood and src/, run `blood test && blood check && blood
 
 ---
 
+## Visual Benchmark Breakdown
+
+Measured on Linux `x86_64` comparing native Blood `v0.4.0` against `v0.5.0` back-to-back (`blood bench` `-O3` micro-benchmarks and paired 13-workload CLI macro-benchmarks against the 24-stack `zpkg-stacks` catalog and a 167-file / 600 KB project):
+
+```text
+Core Engine Micro-Benchmarks (median ns/iter, lower is better)
+
+3-Way JSON Merge (allocs: 90 -> 4, -95.6%)
+  v0.4.0  | ████████████████████████████████████████  10,897 ns
+  v0.5.0  | ██████                                     1,526 ns  (7.14x faster)
+
+Large Template Render — 150 sections (allocs: 12,936 -> 1,100, -91.5%)
+  v0.4.0  | ████████████████████████████████████████ 686,308 ns
+  v0.5.0  | ████████████                             210,418 ns  (3.26x faster)
+
+Static 64 KB File Scan (allocs: 9 -> 1, -88.9%)
+  v0.4.0  | ████████████████████████████████████████  23,364 ns
+  v0.5.0  | █████████████                              7,729 ns  (3.02x faster)
+
+Deep Glob Match (allocs: 187 -> 41, -78.1%)
+  v0.4.0  | ████████████████████████████████████████   5,142 ns
+  v0.5.0  | ██████████████████                         2,338 ns  (2.20x faster)
+```
+
+| End-to-End CLI Workload (Paired Median) | `v0.4.0` | `v0.5.0` | Speedup | Key Optimization |
+| :--- | ---: | ---: | :---: | :--- |
+| `zpkg diff` (167-file / 600 KB project) | `90.9 ms` | **`29.9 ms`** | **`3.04x`** | Packed single-file `pack.bin` snapshots + skip untouched disk reads |
+| `zpkg doctor --json` (167-file project) | `42.8 ms` | **`15.0 ms`** | **`2.86x`** | Metadata-only `verify_snapshot` (zero blob payload reads) + shared lock |
+| `zpkg validate --catalog` (24-stack tap) | `82.3 ms` | **`34.6 ms`** | **`2.38x`** | Multi-core `std.tasks.PoolTasks` parallel catalog validation (deterministic order) |
+| `zpkg new` (167-file / 600 KB project) | `83.3 ms` | **`53.5 ms`** | **`1.56x`** | Direct `O_CREAT\|O_EXCL` fresh writes, boxed span AST + expr cache, zero-copy snapshot move |
+| `zpkg apply` + `zpkg remove` lifecycle | `32.7 ms` | **`22.5 ms`** | **`1.45x`** | Preflight merge cache + lock reuse for `zdocs/INDEX.md` resync |
+| `zpkg docs sync` (45 markdown topics) | `9.0 ms` | **`7.3 ms`** | **`1.24x`** | Streaming single-buffer heading scanner + `DirEntry.kind` walk |
+
+---
+
 ## Architecture & Execution Pipeline
 
 ```mermaid
@@ -154,11 +189,11 @@ flowchart LR
 | :--- | :---: | :--- |
 | CLI, MCP & TUI Surfaces | `src/cli_args.blood`, `src/mcp_server.blood`, `src/tui_picker.blood` | Typed CLI spec (15 commands), `pkg/mcp.stdio` server (`Stdio.Null` isolation, `--root` symlink-aware jail), `pkg/tui` picker with `text_untrusted` |
 | `zdocs/` & Project Context | `src/zdocs.blood` | Auto-maintained `zdocs/INDEX.md` preserving `<!-- zpkg:local -->`, fuzzy topic search (`pkg/fuzzy`), folded multi-entry `[context]` brief |
-| Validation & Diagnostics | `src/validate.blood`, `src/doctor.blood` | Offline stack/catalog dry-composition & CommonMark `zdocs/` link validator, bounded 5s tool probes (`git`/`sh`), read-only home/tap/lock/`zdocs/` health checks |
-| Source & Tap Resolution | `src/source_parse.blood`, `src/source.blood`, `src/tap.blood` | Strict scheme allowlist, immutable per-commit Git trees, fuzzy catalog search (`pkg/fuzzy`) |
-| Template & Layer DAG | `src/template.blood`, `src/glob.blood`, `src/layers.blood` | Native lexer/AST with 1-based line diagnostics, diamond dedup, symlink-rejecting walk, in-memory overlays & `[context]`/`[docs]` fold |
-| Scaffolding & Hooks | `src/scaffold.blood` | Atomic writes, POSIX `+x` preservation, per-source & explicit MCP trust gating, env-only `ZPKG_VAR_*` execution |
-| 3-Way Merge Drift | `src/drift.blood`, `src/digest.blood` | `pkg/diff` 3-way line merge, semantic 3-way JSON & line-delta append merges, cross-machine Git rev fallback |
+| Validation & Diagnostics | `src/validate.blood`, `src/doctor.blood` | Parallel `std.tasks.PoolTasks` catalog & CommonMark `zdocs/` link validator, bounded 5s tool probes (`git`/`sh`), zero-blob `verify_snapshot` health checks |
+| Source & Tap Resolution | `src/source_parse.blood`, `src/source.blood`, `src/tap.blood` | Strict scheme allowlist, immutable per-commit Git trees, packed `pack.bin` BLAKE3 snapshots, fuzzy catalog search (`pkg/fuzzy`) |
+| Template & Layer DAG | `src/template.blood`, `src/glob.blood`, `src/layers.blood` | Zero-copy span lexer, boxed AST (`{% for %}`, `{% if %}`, filters) with per-render expr cache, conditional/computed `[[vars]]`, diamond dedup & `[context]`/`[docs]` fold |
+| Scaffolding & Hooks | `src/scaffold.blood` | Direct `CreateNew`/atomic writes, stack contracts (`min_zpkg_version`, `provides`, `requires`, `conflicts`), preflight merge cache, env-only `ZPKG_VAR_*` execution |
+| 3-Way Merge Drift | `src/drift.blood`, `src/digest.blood` | `pkg/diff` 3-way line merge, structural fast-path semantic 3-way JSON & line-delta append merges, reversible `remove`, cross-machine Git rev fallback |
 
 ---
 
@@ -191,12 +226,12 @@ Global flags (accepted before or after any subcommand): `--json`, `--offline`, `
 
 | Command | Purpose |
 | :--- | :--- |
-| `zpkg new [SOURCE] [TARGET_DIR]` | Scaffold a new project from any stack source (supports `--var`, `--ref`, `--subdir`, `--manager`, `--id`, `--force`, `--trust`, `--no-hooks`, `--no-install`, `--dry-run`, `--yes`) |
-| `zpkg apply <SOURCE>` | Overlay a composable layer/brick onto an existing project (`--dir`, `--id`, `--var`, `--force`, `--trust`, `--dry-run`, `--yes`) |
+| `zpkg new [SOURCE] [TARGET_DIR]` | Scaffold a new project from any stack source (supports `--var`, `--vars-file`, `--ref`, `--subdir`, `--manager`, `--id`, `--force`, `--trust`, `--no-hooks`, `--no-install`, `--dry-run`, `--yes`) |
+| `zpkg apply <SOURCE>` | Overlay a composable layer/brick onto an existing project (`--dir`, `--id`, `--var`, `--vars-file`, `--force`, `--trust`, `--dry-run`, `--yes`) |
 | `zpkg list` | List and fuzzy-search stacks across registered taps (`--tap`, `--kind`, `--category`, `--query`, `-i`/`--interactive` TUI picker) |
-| `zpkg show <SOURCE>` | Inspect stack metadata, layers, variables, planned files, installers, hooks, and trust status |
-| `zpkg diff [ID]` | Show 3-way drift against upstream templates (`--dir`, `--ref`, `--prerelease`, `--var`, `--exit-code`) |
-| `zpkg update [ID]` | Non-destructive 3-way merge upgrade (`--dir`, `--ref`, `--prerelease`, `--var`, `--conflict inline\|rej\|keep-local\|take-upstream`, `--force`, `--dry-run`, `--trust`, `--no-hooks`, `--yes`) |
+| `zpkg show <SOURCE>` | Inspect stack metadata, compatibility contracts, layers, variables, planned files, installers, hooks, and trust status |
+| `zpkg diff [ID]` | Show 3-way drift against upstream templates (`--dir`, `--ref`, `--prerelease`, `--var`, `--vars-file`, `--exit-code`) |
+| `zpkg update [ID]` | Non-destructive 3-way merge upgrade (`--dir`, `--ref`, `--prerelease`, `--var`, `--vars-file`, `--conflict inline\|rej\|keep-local\|take-upstream`, `--force`, `--dry-run`, `--trust`, `--no-hooks`, `--yes`) |
 | `zpkg remove <ID>` | Safely un-apply a stack or layer recorded in `zpkg.json`, reversing owned files, `json_merge` keys, `append` lines, empty directories, and `zdocs/INDEX.md` (`--dir`, `--force`, `--dry-run`) |
 | `zpkg init-stack <NAME>` | Generate a starter `stack.toml` (with `[docs]`/`[context]`), `template/README.md`, and Blood-style `template/zdocs/` (`--kind project\|layer`, `--dir`) |
 | `zpkg tap add\|list\|update\|remove` | Manage decentralized Git or local stack catalogs (`--trusted` on `add`) |
@@ -275,6 +310,10 @@ version = "0.1.0"
 kind = "project" # or "layer"
 description = "Starter Blood CLI stack"
 categories = ["blood", "cli"]
+min_zpkg_version = "0.5.0"
+provides = ["blood-app"]
+requires = [] # capability names or "file:<relpath>"
+conflicts = []
 
 [[layers]]
 source = "../layers/git-hygiene"
@@ -289,6 +328,12 @@ prompt = "Project name"
 default = "my-app"
 required = true
 validate = "^[a-z][a-z0-9_-]*$"
+
+[[vars]]
+name = "module_name"
+type = "string"
+when = "false" # computed/derived var — never prompted
+default = "{{ project_name | snake }}"
 
 [template]
 root = "template"
@@ -357,6 +402,7 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 - [x] `v0.3.0` — Composable Blood-style `zdocs/` knowledge packs (`zpkg docs` + auto-maintained `zdocs/INDEX.md`), declarative `[context]` project briefs (`zpkg context`), offline `zpkg validate` + `doctor` `zdocs/` health checks, MCP `docs`/`context` primitives + `--root` workspace jail, and 110 offline tests
 - [x] `v0.3.1` — Deep-audit hardening (126 offline tests, zero lint warnings, zero hardcoded toolchains), single-command SHA-256-verified `install.sh`, GitHub Actions CI & multi-platform native releases, and companion curated tap [`aswin402/zpkg-stacks`](https://github.com/aswin402/zpkg-stacks)
 - [x] `v0.4.0` — Reversible `zpkg remove <id>` CLI command + `zpkg_remove` 13th MCP tool (atomic conflict checks, recursive nested `json_merge` key removal, line-accurate `append` reversal, safe empty-dir pruning, and `zdocs/INDEX.md` resync), Node-24-ready GitHub Actions CI/Release upgrades, and 131 offline tests
+- [x] `v0.5.0` — Iterative benchmark-driven performance overhaul (`7.14x` faster 3-way JSON merge with `-95.6%` allocs, `3.26x` faster template rendering with `-91.5%` allocs, `3.04x` faster `diff`, `2.86x` faster `doctor`, `2.38x` faster parallel `validate --catalog`, packed `pack.bin` snapshots), template `{% for %}` loops & `json`/`title`/`default`/`indent` filters, conditional/computed `[[vars]]`, stack compatibility contracts (`min_zpkg_version`, `provides`, `requires`, `conflicts`), `--vars-file` (TOML/JSON), and 136 offline tests
 - [ ] `Next` — Companion `zgraph` native codegraph project and Windows prebuilt release evaluation
 
 **Contributing:** Fork the repo, create a feature branch (`feat/your-change`), add offline tests, verify `blood test && blood check && blood lint`, and open a pull request.
@@ -391,7 +437,7 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 [release-url]: https://github.com/aswin402/zpkg/releases
 [ci-shield]: https://img.shields.io/github/actions/workflow/status/aswin402/zpkg/ci.yml?style=for-the-badge&labelColor=0d090a&color=ff8c42&label=CI
 [ci-url]: https://github.com/aswin402/zpkg/actions
-[tests-shield]: https://img.shields.io/badge/TESTS-131_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
+[tests-shield]: https://img.shields.io/badge/TESTS-136_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
 [changelog-url]: ./CHANGELOG.md
 [stars-shield]: https://img.shields.io/github/stars/aswin402/zpkg?style=for-the-badge&labelColor=0d090a&color=ffd07b
 [stars-url]: https://github.com/aswin402/zpkg/stargazers

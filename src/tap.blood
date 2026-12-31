@@ -127,7 +127,7 @@ pub fn tap_update(
                 // Only fast-forward pull when on a branch (skip pull on detached SHA/tag taps)
                 let sym = try zpkg.source.git_run(["-C", dir.clone(), "symbolic-ref", "-q", "HEAD"], "")
                 if sym.is_ok() {
-                    let _ = zpkg.source.git_run(["-C", dir.clone(), "pull", "--ff-only"], "")?
+                    let _ = zpkg.source.git_run(["-C", dir.clone(), "merge", "--ff-only", "@{u}"], "")?
                 }
             }
         }

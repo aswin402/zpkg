@@ -4,6 +4,39 @@ All notable changes to **zpkg** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.5.0] - 2026-12-31
+
+Delivers a 3-iteration benchmark-driven performance overhaul across template rendering, 3-way drift, packed snapshots, diagnostics, and parallel catalog validation, alongside high-value zero-hardcoded template, variable, compatibility-contract, and answer-file features.
+
+### Added
+
+- **Template Loops & New Filters (`src/template.blood`)**
+  - Added `{% for <item> in <list_var> %}...{% endfor %}` iterating comma- or newline-separated lists with nested loop scoping and built-in loop metadata (`loop_index`, `loop_index1`, `loop_first`, `loop_last`).
+  - Added `json` (RFC 8259 string escaping), `title` (Title Case), `default("fallback")`, and `indent("  ")` template filters.
+- **Conditional & Computed Variables (`src/manifest.blood`, `src/layers.blood`)**
+  - Added optional `when = "<expr>"` on `[[vars]]` (skipping prompts and `required` when false, enabling Copier-style derived/computed variables with `when = "false"`).
+  - Added dynamic template interpolation in `[[vars]].default` evaluated sequentially in declaration order against previously resolved variables (e.g. `default = "{{ project_name | snake }}"`).
+- **Stack Compatibility Contracts (`src/manifest.blood`, `src/layers.blood`, `src/scaffold.blood`, `src/cli_args.blood`, `src/mcp_server.blood`)**
+  - Added optional top-level `min_zpkg_version`, `provides`, `requires` (supporting applied stack IDs, provided capability tags, and `file:<relpath>` presence checks with symlink safety), and `conflicts` fields in `stack.toml`.
+  - Persists `provides` into `zpkg.json` (backward-compatible, omitted when empty), enforces `min_zpkg_version` across composition, enforces `requires`/`conflicts` on `zpkg apply` (overridable with `--force`), and surfaces contracts in `zpkg show` and `zpkg_show_stack`.
+- **Reproducible Answer Files (`--vars-file`, `src/manifest.blood`, `src/cli_args.blood`)**
+  - Added `--vars-file <PATH>` on `new`, `apply`, `diff`, and `update` supporting both TOML (including 1-level scoped `[layer]` tables) and flat JSON objects, with explicit `-v`/`--var` flags taking precedence.
+- **Native Micro-Benchmark Suite (`src/perf_bench.blood`)**
+  - Added 6 `blood bench` (`-O3`) kernels covering large template rendering, static 64 KB tag scanning, deep glob matching, deep JSON merging, 3-way JSON merging, and 3-way append merging.
+
+### Performance
+
+- **Template Engine (`3.26x` faster large render / `-91.5%` allocs; `3.02x` faster 64 KB static scan / `-88.9%` allocs):** Single-pass `find_from("{")` tag lexer, zero-copy byte spans across lexing/parsing, boxed `If`/`For` AST nodes (shrinking `Node` ~2.75×), per-render expression & condition caches outside loops, and fused single-pass NUL+tag scanning in `layers.blood`.
+- **3-Way JSON Merge (`7.14x` faster / `-95.6%` allocs):** Zero-alloc structural equality short-circuits in `json_eq_semantic` and `merge_json_3way_at` before allocating hash maps or recursing into unchanged nested subtrees.
+- **Glob Matcher (`2.20x` faster / `-78.1%` allocs):** Zero-alloc ASCII byte segment matching, literal fast path, and single path split in `matches_any`.
+- **Packed Base Snapshots & Zero-Blob Verification (`3.04x` faster `diff`, `2.86x` faster `doctor`):** Packed all snapshot payloads into a single contiguous `pack.bin` with `(offset, len)` bounds-checked indices (100% backward-compatible with legacy per-file `blobs/`), metadata-only `verify_snapshot` for `doctor`, and untouched-file disk read skipping in `drift.blood`.
+- **Parallel Multi-Core Catalog Validation (`2.38x` faster `validate --catalog`):** Added `.Scheduler` capability (`package.blood`) and structured `std.tasks.PoolTasks` `scope`/`fork` parallelism in `validate_catalog_dir` with deterministic catalog-order issue aggregation.
+- **Fast Scaffolding, Layering & `zdocs/` (`1.56x` faster large `new`, `1.45x` faster `apply+remove`, `1.24x` faster `docs sync`):** Direct symlink-safe `O_CREAT|O_EXCL` file creation on fresh `run_new`, zero-copy `composed.files.remove` move into snapshots, preflight merge caching in `run_apply`, streaming single-buffer heading extraction & search in `zdocs.blood`, `DirEntry.kind` tree walks, and single-fetch `git merge --ff-only @{u}` in `tap.blood`.
+
+### Verification
+
+- 136 offline unit, integration, security regression, MCP stdio, TUI `TestApp`, and end-to-end CLI tests passing (`blood test`), clean `blood check`, zero `blood lint` warnings/errors, `blood bench` (`-O3`) regression-free, and verified portable native release binary build (`BLOOD_CPU=generic blood build zpkg.main --release -o ./zpkg`).
+
 ## [v0.4.0] - 2026-12-31
 
 Adds safe, reversible stack/layer un-installation (`zpkg remove <id>` and `zpkg_remove` MCP tool), improves nested JSON 3-way key removal so sibling keys are preserved without false conflicts, and upgrades CI/Release GitHub Actions off Node 20.

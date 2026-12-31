@@ -2,22 +2,12 @@ namespace zpkg.template
 
 priv const MAX_EVAL_DEPTH: u64 = 64u64
 
-priv fn slice_bytes(v: [u8], from: u64, to: u64) -> str {
-    if from >= to || from >= v.len() {
-        return ""
-    }
-    let end = std.num.min(to, v.len())
-    let out = std.bytes.Bytes.with_capacity(end - from)
-    out.push_bytes(v[from..end])
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 priv fn slice_str(s: str, from: u64, to: u64) -> str {
-    if from >= to {
+    if from >= to || from >= s.len() {
         return ""
     }
-    let raw = std.bytes.of_str(s)
-    slice_bytes(raw.view_of(), from, to)
+    let end = std.num.min(to, s.len())
+    s[from..end].clone()
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
@@ -45,9 +35,9 @@ priv fn is_ident_char(b: u8) -> bool {
 }
 
 priv fn to_lower_ascii(s: str) -> str {
-    let raw = std.bytes.of_str(s)
+    let raw: [u8] = s
     let out = std.bytes.Bytes.with_capacity(raw.len())
-    for b in raw.view_of() {
+    for b in raw {
         if is_ascii_upper(b) {
             out.push_byte(b + 32u8)
         } else {
@@ -58,9 +48,9 @@ priv fn to_lower_ascii(s: str) -> str {
 }
 
 priv fn to_upper_ascii(s: str) -> str {
-    let raw = std.bytes.of_str(s)
+    let raw: [u8] = s
     let out = std.bytes.Bytes.with_capacity(raw.len())
-    for b in raw.view_of() {
+    for b in raw {
         if is_ascii_lower(b) {
             out.push_byte(b - 32u8)
         } else {
@@ -71,8 +61,7 @@ priv fn to_upper_ascii(s: str) -> str {
 }
 
 priv fn split_words(s: str) -> Vec<str> {
-    let raw = std.bytes.of_str(s)
-    let v = raw.view_of()
+    let v: [u8] = s
     let n = v.len()
     let words: Vec<str> = []
     let cur = std.bytes.Bytes.new()
@@ -114,8 +103,7 @@ priv fn capitalize_word(w: str) -> str {
     if w.is_empty() {
         return ""
     }
-    let raw = std.bytes.of_str(w)
-    let v = raw.view_of()
+    let v: [u8] = w
     let out = std.bytes.Bytes.with_capacity(v.len())
     let first = v[0]
     if is_ascii_lower(first) {
@@ -145,6 +133,41 @@ pub fn apply_filter(
             }
         }
         return value.replace(args[0], args[1])
+    }
+    if filter_name == "default" {
+        if args.len() != 1 {
+            fail zpkg.error.ZpkgError.TemplateError {
+                file: file_label.clone(),
+                line,
+                msg: "filter 'default' expects exactly 1 string argument",
+            }
+        }
+        return if value.is_empty() { args[0].clone() } else { value.clone() }
+    }
+    if filter_name == "indent" {
+        if args.len() != 1 {
+            fail zpkg.error.ZpkgError.TemplateError {
+                file: file_label.clone(),
+                line,
+                msg: "filter 'indent' expects exactly 1 string argument",
+            }
+        }
+        let prefix = args[0]
+        if value.is_empty() || prefix.is_empty() {
+            return value.clone()
+        }
+        let parts = value.split("\n")
+        let out = std.bytes.Bytes.with_capacity(value.len() + parts.len() * prefix.len())
+        for i in 0..parts.len() {
+            if i > 0u64 {
+                out.push_byte(10u8)
+            }
+            if !parts[i].is_empty() {
+                out.push_str(prefix)
+                out.push_str(parts[i])
+            }
+        }
+        return out.to_str() catch { std.Malformed { .. } => value.clone() }
     }
     if !args.is_empty() {
         fail zpkg.error.ZpkgError.TemplateError {
@@ -179,6 +202,17 @@ pub fn apply_filter(
         }
         return out
     }
+    if filter_name == "title" {
+        let words = split_words(value)
+        let titled = Vec.with_capacity<str>(words.len())
+        for w in words {
+            titled.push(capitalize_word(w))
+        }
+        return std.text.join(titled, " ")
+    }
+    if filter_name == "json" {
+        return std.json.Value.Str { value: value.clone() }.encode()
+    }
     if filter_name == "upper" {
         return to_upper_ascii(value)
     }
@@ -210,8 +244,7 @@ priv enum CondTok {
 }
 
 priv fn lex_condition(expr: str, file_label: str, line: u64) -> Vec<CondTok> fails { zpkg.error.ZpkgError } {
-    let raw = std.bytes.of_str(expr)
-    let v = raw.view_of()
+    let v: [u8] = expr
     let n = v.len()
     let i: u64 = 0
     let toks: Vec<CondTok> = []
@@ -505,6 +538,31 @@ pub fn eval_condition(
     if trimmed.is_empty() {
         return true
     }
+    // Fast path: bare identifier (e.g. `{% if enable_metrics %}`) without lexing
+    let tb: [u8] = trimmed
+    let is_bare_ident = true
+    for b in tb {
+        if !is_ident_char(b) {
+            is_bare_ident = false
+            break
+        }
+    }
+    if is_bare_ident && trimmed != "and" && trimmed != "or" && trimmed != "not" {
+        if trimmed == "true" {
+            return true
+        }
+        if trimmed == "false" {
+            return false
+        }
+        if vars.get_view(trimmed) is .Some(v) {
+            return is_truthy(v)
+        }
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "undefined variable '$trimmed'",
+        }
+    }
     let toks = lex_condition(trimmed, file_label, line)?
     let pos: u64 = 0
     let result = eval_cond_or(toks.view_of(), mut pos, vars, true, 0u64, file_label, line)?
@@ -521,8 +579,7 @@ pub fn eval_condition(
 // ── Template interpolation expression evaluation ─────────────────────────
 
 priv fn split_pipes(expr: str) -> Vec<str> {
-    let raw = std.bytes.of_str(expr)
-    let v = raw.view_of()
+    let v: [u8] = expr
     let parts: Vec<str> = []
     let start: u64 = 0
     let in_quote: u8 = 0u8
@@ -573,8 +630,7 @@ priv fn parse_filter_call(seg: str, file_label: str, line: u64) -> (str, Vec<str
     if inside.is_empty() {
         return (name, args)
     }
-    let raw = std.bytes.of_str(inside)
-    let v = raw.view_of()
+    let v: [u8] = inside
     let i: u64 = 0
     let expect_comma = false
     while i < v.len() {
@@ -659,6 +715,17 @@ priv fn eval_interp(
     file_label: str,
     line: u64,
 ) -> str fails { zpkg.error.ZpkgError } {
+    if body.is_empty() {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "empty interpolation tag",
+        }
+    }
+    // Fast path: bare variable interpolation with no pipe filters
+    if !body.contains("|") {
+        return lookup_var_strict(vars, body, file_label, line)?
+    }
     let segs = split_pipes(body)
     if segs.is_empty() || segs[0].is_empty() {
         fail zpkg.error.ZpkgError.TemplateError {
@@ -675,13 +742,65 @@ priv fn eval_interp(
     val
 }
 
-// ── Template tokenizer, AST parser, and renderer ─────────────────────────
+// ── Template tokenizer, AST parser, and renderer (single-pass, zero-copy spans) ─
+
+pub fn has_template_tags(v: [u8]) -> bool {
+    let n = v.len()
+    let i: u64 = 0
+    while i + 1u64 < n {
+        if v[i] == 123u8 {
+            let nxt = v[i + 1u64]
+            if nxt == 123u8 || nxt == 37u8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_template_tags_str(input: str, v: [u8]) -> bool {
+    let n = v.len()
+    let pos: u64 = 0
+    while pos + 1u64 < n {
+        let p = input.find_from("{", pos) catch { NotFound { .. } => return false }
+        if p + 1u64 >= n {
+            return false
+        }
+        let nxt = v[p + 1u64]
+        if nxt == 123u8 || nxt == 37u8 {
+            return true
+        }
+        pos = p + 1u64
+    }
+    false
+}
+
+priv fn find_next_tag(input: str, v: [u8], from: u64) -> (u64, bool) {
+    let n = v.len()
+    let pos = from
+    while pos + 1u64 < n {
+        let p = input.find_from("{", pos) catch { NotFound { .. } => return (n, false) }
+        if p + 1u64 >= n {
+            return (n, false)
+        }
+        let nxt = v[p + 1u64]
+        if nxt == 123u8 {
+            return (p, true)
+        }
+        if nxt == 37u8 {
+            return (p, false)
+        }
+        pos = p + 1u64
+    }
+    (n, false)
+}
 
 priv enum TplToken {
-    Text { content: str },
-    RawText { content: str },
-    VarTag { body: str, line: u64, trim_l: bool, trim_r: bool },
-    StmtTag { body: str, line: u64, trim_l: bool, trim_r: bool },
+    Text { start: u64, end: u64 },
+    RawText { start: u64, end: u64 },
+    VarTag { start: u64, end: u64, line: u64, trim_l: bool, trim_r: bool },
+    StmtTag { start: u64, end: u64, line: u64, trim_l: bool, trim_r: bool },
 }
 
 priv fn count_newlines_bytes(v: [u8], from: u64, to: u64) -> u64 {
@@ -689,7 +808,7 @@ priv fn count_newlines_bytes(v: [u8], from: u64, to: u64) -> u64 {
     let end = std.num.min(to, v.len())
     for i in from..end {
         if v[i] == 10u8 {
-            count += 1
+            count += 1u64
         }
     }
     count
@@ -725,81 +844,75 @@ priv fn find_close_delim_quote_aware(v: [u8], from: u64, d0: u8, d1: u8) -> Opti
     .None
 }
 
-priv fn trim_trailing_ws(s: str) -> str {
-    let end = s.len()
-    while end > 0 && is_ascii_ws(s.byte(end - 1)) {
-        end -= 1
+priv fn trim_trailing_span(v: [u8], start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && is_ascii_ws(v[e - 1u64]) {
+        e -= 1u64
     }
-    slice_str(s, 0, end)
+    e
 }
 
-priv fn trim_leading_ws(s: str) -> str {
-    let start: u64 = 0
-    while start < s.len() && is_ascii_ws(s.byte(start)) {
-        start += 1
+priv fn trim_leading_span(v: [u8], start: u64, end: u64) -> u64 {
+    let s = start
+    while s < end && is_ascii_ws(v[s]) {
+        s += 1u64
     }
-    slice_str(s, start, s.len())
+    s
 }
 
 priv fn find_endraw(input: str, v: [u8], from: u64) -> Option<(u64, u64, bool, bool)> {
     let i = from
-    let n = input.len()
-    while i + 1 < n {
+    let n = v.len()
+    while i + 1u64 < n {
         let p = input.find_from("{%", i) catch { NotFound { .. } => n }
         if p >= n {
             return .None
         }
-        let close = input.find_from("%}", p + 2) catch { NotFound { .. } => n }
+        let close = input.find_from("%}", p + 2u64) catch { NotFound { .. } => n }
         if close >= n {
             return .None
         }
-        let nested = input.find_from("{%", p + 2) catch { NotFound { .. } => close }
+        let nested = input.find_from("{%", p + 2u64) catch { NotFound { .. } => close }
         if nested < close {
             i = nested
             continue
         }
-        let inner_start = p + 2
+        let inner_start = p + 2u64
         let inner_end = close
         let trim_l = false
         let trim_r = false
         if inner_start < inner_end && v[inner_start] == 45u8 {
             trim_l = true
-            inner_start += 1
+            inner_start += 1u64
         }
-        if inner_end > inner_start && v[inner_end - 1] == 45u8 {
-            inner_end -= 1
+        if inner_end > inner_start && v[inner_end - 1u64] == 45u8 {
+            inner_end -= 1u64
             trim_r = true
         }
-        let inner = slice_bytes(v, inner_start, inner_end).trim()
+        let inner = input[inner_start..inner_end].trim()
         if inner == "endraw" {
-            return .Some((p, close + 2, trim_l, trim_r))
+            return .Some((p, close + 2u64, trim_l, trim_r))
         }
-        i = close + 2
+        i = close + 2u64
     }
     .None
 }
 
-priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.error.ZpkgError } {
-    let raw = std.bytes.of_str(input)
-    let v = raw.view_of()
+priv fn lex_template(input: str, v: [u8], file_label: str) -> Vec<TplToken> fails { zpkg.error.ZpkgError } {
     let toks: Vec<TplToken> = []
     let n = v.len()
     let pos: u64 = 0
     let line: u64 = 1
     while pos < n {
-        let next_var = input.find_from("{{", pos) catch { NotFound { .. } => n }
-        let next_stmt = input.find_from("{%", pos) catch { NotFound { .. } => n }
-        let next_tag = std.num.min(next_var, next_stmt)
+        let (next_tag, is_var) = find_next_tag(input, v, pos)
         if next_tag > pos {
-            let txt = slice_bytes(v, pos, next_tag)
             line += count_newlines_bytes(v, pos, next_tag)
-            toks.push(TplToken.Text { content: move txt })
+            toks.push(TplToken.Text { start: pos, end: next_tag })
             pos = next_tag
         }
         if pos >= n {
             break
         }
-        let is_var = next_var == pos
         let tag_line = line
         if is_var {
             let .Some(close) = find_close_delim_quote_aware(v, pos + 2u64, 125u8, 125u8) else {
@@ -809,22 +922,23 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
                     msg: "unclosed '{{' tag",
                 }
             }
-            let s0 = pos + 2
+            let s0 = pos + 2u64
             let s1 = close
             let trim_l = false
             let trim_r = false
             if s0 < s1 && v[s0] == 45u8 {
                 trim_l = true
-                s0 += 1
+                s0 += 1u64
             }
-            if s1 > s0 && v[s1 - 1] == 45u8 {
+            if s1 > s0 && v[s1 - 1u64] == 45u8 {
                 trim_r = true
-                s1 -= 1
+                s1 -= 1u64
             }
-            let body = slice_bytes(v, s0, s1).trim()
-            line += count_newlines_bytes(v, pos, close + 2)
-            toks.push(TplToken.VarTag { body, line: tag_line, trim_l, trim_r })
-            pos = close + 2
+            s0 = trim_leading_span(v, s0, s1)
+            s1 = trim_trailing_span(v, s0, s1)
+            line += count_newlines_bytes(v, pos, close + 2u64)
+            toks.push(TplToken.VarTag { start: s0, end: s1, line: tag_line, trim_l, trim_r })
+            pos = close + 2u64
         } else {
             let .Some(close) = find_close_delim_quote_aware(v, pos + 2u64, 37u8, 125u8) else {
                 fail zpkg.error.ZpkgError.TemplateError {
@@ -833,27 +947,29 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
                     msg: "unclosed '{%' tag",
                 }
             }
-            let s0 = pos + 2
+            let s0 = pos + 2u64
             let s1 = close
             let trim_l = false
             let trim_r = false
             if s0 < s1 && v[s0] == 45u8 {
                 trim_l = true
-                s0 += 1
+                s0 += 1u64
             }
-            if s1 > s0 && v[s1 - 1] == 45u8 {
+            if s1 > s0 && v[s1 - 1u64] == 45u8 {
                 trim_r = true
-                s1 -= 1
+                s1 -= 1u64
             }
-            let body = slice_bytes(v, s0, s1).trim()
-            line += count_newlines_bytes(v, pos, close + 2)
-            pos = close + 2
-            if body == "raw" {
+            s0 = trim_leading_span(v, s0, s1)
+            s1 = trim_trailing_span(v, s0, s1)
+            let is_raw = (s1 - s0 == 3u64) && v[s0] == 114u8 && v[s0 + 1u64] == 97u8 && v[s0 + 2u64] == 119u8
+            line += count_newlines_bytes(v, pos, close + 2u64)
+            pos = close + 2u64
+            if is_raw {
                 if trim_l && !toks.is_empty() {
-                    let last_idx = toks.len() - 1
-                    if toks[last_idx] is .Text { content } {
-                        let trimmed_prev = trim_trailing_ws(content)
-                        let _ = std.Vec.replace(mut toks, last_idx, TplToken.Text { content: move trimmed_prev }) catch { NotFound { .. } => TplToken.Text { content: "" } }
+                    let last_idx = toks.len() - 1u64
+                    if toks[last_idx] is .Text { start: ts, end: te } {
+                        let new_e = trim_trailing_span(v, ts, te)
+                        let _ = std.Vec.replace(mut toks, last_idx, TplToken.Text { start: ts, end: new_e }) catch { NotFound { .. } => TplToken.Text { start: 0u64, end: 0u64 } }
                     }
                 }
                 let found = find_endraw(input, v, pos)
@@ -864,99 +980,232 @@ priv fn lex_template(input: str, file_label: str) -> Vec<TplToken> fails { zpkg.
                         msg: "unclosed '{% raw %}' block",
                     }
                 }
-                let raw_text = slice_bytes(v, pos, raw_end)
+                let rs = pos
+                let re = raw_end
                 if trim_r {
-                    raw_text = trim_leading_ws(raw_text)
+                    rs = trim_leading_span(v, rs, re)
                 }
                 if end_trim_l {
-                    raw_text = trim_trailing_ws(raw_text)
+                    re = trim_trailing_span(v, rs, re)
                 }
                 line += count_newlines_bytes(v, pos, after_endraw)
-                toks.push(TplToken.RawText { content: move raw_text })
+                toks.push(TplToken.RawText { start: rs, end: re })
                 pos = after_endraw
                 if end_trim_r {
                     while pos < n && is_ascii_ws(v[pos]) {
                         if v[pos] == 10u8 {
-                            line += 1
+                            line += 1u64
                         }
-                        pos += 1
+                        pos += 1u64
                     }
                 }
             } else {
-                toks.push(TplToken.StmtTag { body, line: tag_line, trim_l, trim_r })
+                toks.push(TplToken.StmtTag { start: s0, end: s1, line: tag_line, trim_l, trim_r })
             }
         }
     }
-    // Apply trim_l / trim_r markers to adjacent Text tokens ONLY (never mutating RawText!)
+    // Apply trim_l / trim_r markers to adjacent Text spans ONLY (never mutating RawText!)
     let trim_next = false
-    let cleaned: Vec<TplToken> = []
+    let cleaned = Vec.with_capacity<TplToken>(toks.len())
     for tok in move toks {
         match tok {
-            .Text { content } => {
-                let c = if trim_next { trim_leading_ws(content) } else { content }
+            .Text { start: ts, end: te } => {
+                let ns = if trim_next { trim_leading_span(v, ts, te) } else { ts }
                 trim_next = false
-                cleaned.push(TplToken.Text { content: move c })
+                if ns < te {
+                    cleaned.push(TplToken.Text { start: ns, end: te })
+                }
             }
-            .RawText { content } => {
+            .RawText { start: rs, end: re } => {
                 trim_next = false
-                cleaned.push(TplToken.RawText { content: move content })
+                if rs < re {
+                    cleaned.push(TplToken.RawText { start: rs, end: re })
+                }
             }
-            .VarTag { body, line: l, trim_l, trim_r } => {
+            .VarTag { start: vs, end: ve, line: l, trim_l, trim_r } => {
                 if trim_l && !cleaned.is_empty() {
-                    let idx = cleaned.len() - 1
-                    if cleaned[idx] is .Text { content } {
-                        let t = trim_trailing_ws(content)
-                        let _ = std.Vec.replace(mut cleaned, idx, TplToken.Text { content: move t }) catch { NotFound { .. } => TplToken.Text { content: "" } }
+                    let idx = cleaned.len() - 1u64
+                    if cleaned[idx] is .Text { start: ts, end: te } {
+                        let new_e = trim_trailing_span(v, ts, te)
+                        let _ = std.Vec.replace(mut cleaned, idx, TplToken.Text { start: ts, end: new_e }) catch { NotFound { .. } => TplToken.Text { start: 0u64, end: 0u64 } }
                     }
                 }
                 trim_next = trim_r
-                cleaned.push(TplToken.VarTag { body, line: l, trim_l, trim_r })
+                cleaned.push(TplToken.VarTag { start: vs, end: ve, line: l, trim_l, trim_r })
             }
-            .StmtTag { body, line: l, trim_l, trim_r } => {
+            .StmtTag { start: ss, end: se, line: l, trim_l, trim_r } => {
                 if trim_l && !cleaned.is_empty() {
-                    let idx = cleaned.len() - 1
-                    if cleaned[idx] is .Text { content } {
-                        let t = trim_trailing_ws(content)
-                        let _ = std.Vec.replace(mut cleaned, idx, TplToken.Text { content: move t }) catch { NotFound { .. } => TplToken.Text { content: "" } }
+                    let idx = cleaned.len() - 1u64
+                    if cleaned[idx] is .Text { start: ts, end: te } {
+                        let new_e = trim_trailing_span(v, ts, te)
+                        let _ = std.Vec.replace(mut cleaned, idx, TplToken.Text { start: ts, end: new_e }) catch { NotFound { .. } => TplToken.Text { start: 0u64, end: 0u64 } }
                     }
                 }
                 trim_next = trim_r
-                cleaned.push(TplToken.StmtTag { body, line: l, trim_l, trim_r })
+                cleaned.push(TplToken.StmtTag { start: ss, end: se, line: l, trim_l, trim_r })
             }
         }
     }
     cleaned
 }
 
-priv fn match_stmt_keyword(body: str, kw: str) -> Option<str> {
-    if !body.starts_with(kw) || body.len() <= kw.len() {
+priv fn match_stmt_keyword_span(v: [u8], start: u64, end: u64, kw: str) -> Option<(u64, u64)> {
+    let klen = kw.len()
+    if end <= start + klen {
         return .None
     }
-    if !is_ascii_ws(body.byte(kw.len())) {
+    let kb: [u8] = kw
+    for i in 0..klen {
+        if v[start + i] != kb[i] {
+            return .None
+        }
+    }
+    if !is_ascii_ws(v[start + klen]) {
         return .None
     }
-    .Some(slice_str(body, kw.len() + 1u64, body.len()).trim())
+    let a0 = trim_leading_span(v, start + klen + 1u64, end)
+    let a1 = trim_trailing_span(v, a0, end)
+    .Some((a0, a1))
 }
 
 priv struct IfBranch {
-    cond: str,
+    cond_start: u64,
+    cond_end: u64,
     line: u64,
     body: Vec<Node>,
 }
 
-priv enum Node {
-    Text { content: str },
-    Interp { body: str, line: u64 },
-    If { branches: Vec<IfBranch>, else_body: Vec<Node>, line: u64 },
+priv struct IfNode {
+    branches: Vec<IfBranch>,
+    else_body: Vec<Node>,
+    line: u64,
 }
 
+priv struct ForNode {
+    item_var: str,
+    list_var: str,
+    body: Vec<Node>,
+    line: u64,
+}
+
+priv enum Node {
+    Text { start: u64, end: u64 },
+    Interp { start: u64, end: u64, line: u64 },
+    If { data: std.Box<IfNode> },
+    For { data: std.Box<ForNode> },
+}
+
+priv fn parse_for_header(header: str, file_label: str, line: u64) -> (str, str) fails { zpkg.error.ZpkgError } {
+    let v: [u8] = header
+    let n = v.len()
+    let i: u64 = 0
+    while i < n && is_ascii_ws(v[i]) {
+        i += 1u64
+    }
+    let item_start = i
+    while i < n && is_ident_char(v[i]) {
+        i += 1u64
+    }
+    if i == item_start {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "expected loop variable name in '{% for $header %}'",
+        }
+    }
+    let item_var = header[item_start..i].clone()
+    let ws_before_in = i
+    while i < n && is_ascii_ws(v[i]) {
+        i += 1u64
+    }
+    if i == ws_before_in || i + 2u64 > n || v[i] != 105u8 || v[i + 1u64] != 110u8 {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "expected 'in' keyword in '{% for $header %}'",
+        }
+    }
+    i += 2u64
+    let ws_after_in = i
+    while i < n && is_ascii_ws(v[i]) {
+        i += 1u64
+    }
+    if i == ws_after_in {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "expected whitespace after 'in' in '{% for $header %}'",
+        }
+    }
+    let list_start = i
+    while i < n && is_ident_char(v[i]) {
+        i += 1u64
+    }
+    if i == list_start {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "expected list variable name in '{% for $header %}'",
+        }
+    }
+    let list_var = header[list_start..i].clone()
+    while i < n && is_ascii_ws(v[i]) {
+        i += 1u64
+    }
+    if i != n {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "unexpected trailing tokens in '{% for $header %}'",
+        }
+    }
+    if item_var == "true" || item_var == "false" {
+        fail zpkg.error.ZpkgError.TemplateError {
+            file: file_label.clone(),
+            line,
+            msg: "cannot bind loop variable to reserved literal '$item_var'",
+        }
+    }
+    (item_var, list_var)
+}
+
+priv fn split_list_items(raw: str) -> Vec<str> {
+    let v: [u8] = raw
+    let n = v.len()
+    let items: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..n {
+        let b = v[i]
+        if b == 44u8 || b == 10u8 || b == 13u8 {
+            if i > start {
+                let s = raw[start..i].trim()
+                if !s.is_empty() {
+                    items.push(move s)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let s = raw[start..n].trim()
+        if !s.is_empty() {
+            items.push(move s)
+        }
+    }
+    items
+}
+
+// stop_mode: 0 = top-level, 1 = inside `{% if %}`, 2 = inside `{% for %}`
+// Returns (nodes, stop_start, stop_end, stop_line)
 priv fn parse_nodes(
+    input: str,
+    v: [u8],
     toks: [TplToken],
     mut pos: u64,
-    stop_on_branch: bool,
+    stop_mode: u8,
     depth: u64,
     file_label: str,
-) -> (Vec<Node>, str, u64) fails { zpkg.error.ZpkgError } {
+) -> (Vec<Node>, u64, u64, u64) fails { zpkg.error.ZpkgError } {
     if depth > MAX_EVAL_DEPTH {
         fail zpkg.error.ZpkgError.TemplateError {
             file: file_label.clone(),
@@ -967,34 +1216,39 @@ priv fn parse_nodes(
     let nodes: Vec<Node> = []
     while pos < toks.len() {
         match toks[pos] {
-            .Text { content } | .RawText { content } => {
-                nodes.push(Node.Text { content: content.clone() })
-                pos += 1
+            .Text { start, end } | .RawText { start, end } => {
+                if start < end {
+                    nodes.push(Node.Text { start, end })
+                }
+                pos += 1u64
             }
-            .VarTag { body, line, .. } => {
-                nodes.push(Node.Interp { body: body.clone(), line })
-                pos += 1
+            .VarTag { start, end, line, .. } => {
+                nodes.push(Node.Interp { start, end, line })
+                pos += 1u64
             }
-            .StmtTag { body, line, .. } => {
-                if match_stmt_keyword(body, "if") is .Some(cond) {
+            .StmtTag { start, end, line, .. } => {
+                if match_stmt_keyword_span(v, start, end, "if") is .Some((c0, c1)) {
                     let if_line = line
-                    pos += 1
+                    pos += 1u64
                     let branches: Vec<IfBranch> = []
                     let else_body: Vec<Node> = []
-                    let cur_cond = cond
+                    let cur_c0 = c0
+                    let cur_c1 = c1
                     let cur_line = if_line
                     let closed = false
                     while !closed {
-                        let (chunk, stop_tag, stop_line) = parse_nodes(toks, mut pos, true, depth + 1u64, file_label)?
-                        branches.push(IfBranch { cond: cur_cond.clone(), line: cur_line, body: move chunk })
+                        let (chunk, stop_s, stop_e, stop_line) = parse_nodes(input, v, toks, mut pos, 1u8, depth + 1u64, file_label)?
+                        branches.push(IfBranch { cond_start: cur_c0, cond_end: cur_c1, line: cur_line, body: move chunk })
+                        let stop_tag = input[stop_s..stop_e]
                         if stop_tag == "endif" {
                             closed = true
-                        } else if match_stmt_keyword(stop_tag, "elif") is .Some(next_cond) {
-                            cur_cond = next_cond
+                        } else if match_stmt_keyword_span(v, stop_s, stop_e, "elif") is .Some((nc0, nc1)) {
+                            cur_c0 = nc0
+                            cur_c1 = nc1
                             cur_line = stop_line
                         } else if stop_tag == "else" {
-                            let (ebody, end_tag, _) = parse_nodes(toks, mut pos, true, depth + 1u64, file_label)?
-                            if end_tag != "endif" {
+                            let (ebody, end_s, end_e, _) = parse_nodes(input, v, toks, mut pos, 1u8, depth + 1u64, file_label)?
+                            if input[end_s..end_e] != "endif" {
                                 fail zpkg.error.ZpkgError.TemplateError {
                                     file: file_label.clone(),
                                     line: if_line,
@@ -1011,35 +1265,66 @@ priv fn parse_nodes(
                             }
                         }
                     }
-                    nodes.push(Node.If { branches, else_body, line: if_line })
-                } else if body == "endif" || body == "else" || match_stmt_keyword(body, "elif").is_some() {
-                    if !stop_on_branch {
+                    nodes.push(Node.If { data: std.Box.new(IfNode { branches, else_body, line: if_line }) })
+                } else if match_stmt_keyword_span(v, start, end, "for") is .Some((f0, f1)) {
+                    let for_line = line
+                    let (item_var, list_var) = parse_for_header(input[f0..f1], file_label, for_line)?
+                    pos += 1u64
+                    let (fbody, stop_s, stop_e, _) = parse_nodes(input, v, toks, mut pos, 2u8, depth + 1u64, file_label)?
+                    if input[stop_s..stop_e] != "endfor" {
+                        fail zpkg.error.ZpkgError.TemplateError {
+                            file: file_label.clone(),
+                            line: for_line,
+                            msg: "unclosed '{% for %}' block",
+                        }
+                    }
+                    nodes.push(Node.For { data: std.Box.new(ForNode { item_var, list_var, body: move fbody, line: for_line }) })
+                } else {
+                    let body = input[start..end]
+                    if body == "endif" || body == "else" || match_stmt_keyword_span(v, start, end, "elif").is_some() {
+                        if stop_mode != 1u8 {
+                            fail zpkg.error.ZpkgError.TemplateError {
+                                file: file_label.clone(),
+                                line,
+                                msg: "unexpected '{% $body %}' without matching '{% if %}'",
+                            }
+                        }
+                        pos += 1u64
+                        return (nodes, start, end, line)
+                    } else if body == "endfor" {
+                        if stop_mode != 2u8 {
+                            fail zpkg.error.ZpkgError.TemplateError {
+                                file: file_label.clone(),
+                                line,
+                                msg: "unexpected '{% endfor %}' without matching '{% for %}'",
+                            }
+                        }
+                        pos += 1u64
+                        return (nodes, start, end, line)
+                    } else {
                         fail zpkg.error.ZpkgError.TemplateError {
                             file: file_label.clone(),
                             line,
-                            msg: "unexpected '{% $body %}' without matching '{% if %}'",
+                            msg: "unknown template statement '{% $body %}'",
                         }
-                    }
-                    pos += 1
-                    return (nodes, body.clone(), line)
-                } else {
-                    fail zpkg.error.ZpkgError.TemplateError {
-                        file: file_label.clone(),
-                        line,
-                        msg: "unknown template statement '{% $body %}'",
                     }
                 }
             }
         }
     }
-    (nodes, "", 0u64)
+    (nodes, 0u64, 0u64, 0u64)
 }
 
 priv fn render_nodes(
+    input: str,
+    v: [u8],
     nodes: [Node],
     vars: std.OrderedMap<str, str>,
     file_label: str,
     depth: u64,
+    use_cache: bool,
+    mut interp_cache: Map<str, str>,
+    mut cond_cache: Map<str, bool>,
     mut out: std.bytes.Bytes,
 ) fails { zpkg.error.ZpkgError } {
     if depth > MAX_EVAL_DEPTH {
@@ -1051,22 +1336,85 @@ priv fn render_nodes(
     }
     for node in nodes {
         match node {
-            .Text { content } => out.push_str(content),
-            .Interp { body, line } => {
-                let v = eval_interp(body, vars, file_label, line)?
-                out.push_str(v)
+            .Text { start, end } => out.push_bytes(v[start..end]),
+            .Interp { start, end, line } => {
+                let body = input[start..end]
+                if body.is_empty() {
+                    fail zpkg.error.ZpkgError.TemplateError {
+                        file: file_label.clone(),
+                        line,
+                        msg: "empty interpolation tag",
+                    }
+                }
+                if !body.contains("|") {
+                    if body == "true" {
+                        out.push_str("true")
+                    } else if body == "false" {
+                        out.push_str("false")
+                    } else if vars.get_view(body) is .Some(val_v) {
+                        out.push_str(val_v)
+                    } else {
+                        fail zpkg.error.ZpkgError.TemplateError {
+                            file: file_label.clone(),
+                            line,
+                            msg: "undefined variable '$body'",
+                        }
+                    }
+                } else if use_cache {
+                    if interp_cache.get_view(body) is .Some(cached) {
+                        out.push_str(cached)
+                    } else {
+                        let val = eval_interp(body, vars, file_label, line)?
+                        out.push_str(val)
+                        interp_cache.insert(body.clone(), move val)
+                    }
+                } else {
+                    let val = eval_interp(body, vars, file_label, line)?
+                    out.push_str(val)
+                }
             }
-            .If { branches, else_body, .. } => {
-                let matched = for br in branches {
-                    if eval_condition(br.cond, vars, file_label, br.line)? {
-                        render_nodes(br.body.view_of(), vars, file_label, depth + 1u64, mut out)?
+            .If { data } => {
+                let ifn = data.view()
+                let matched = for br in ifn.branches {
+                    let cond = input[br.cond_start..br.cond_end]
+                    let ok = if use_cache {
+                        if cond_cache.lookup(cond) is .Some(cval) {
+                            cval
+                        } else {
+                            let r = eval_condition(cond, vars, file_label, br.line)?
+                            cond_cache.insert(cond.clone(), r)
+                            r
+                        }
+                    } else {
+                        eval_condition(cond, vars, file_label, br.line)?
+                    }
+                    if ok {
+                        render_nodes(input, v, br.body.view_of(), vars, file_label, depth + 1u64, use_cache, mut interp_cache, mut cond_cache, mut out)?
                         break true
                     }
                 } else {
                     false
                 }
                 if !matched {
-                    render_nodes(else_body.view_of(), vars, file_label, depth + 1u64, mut out)?
+                    render_nodes(input, v, ifn.else_body.view_of(), vars, file_label, depth + 1u64, use_cache, mut interp_cache, mut cond_cache, mut out)?
+                }
+            }
+            .For { data } => {
+                let fn_node = data.view()
+                let raw_list = lookup_var_strict(vars, fn_node.list_var, file_label, fn_node.line)?
+                let items = split_list_items(raw_list)
+                let count = items.len()
+                if count == 0u64 {
+                    continue
+                }
+                let loop_vars = vars.clone()
+                for idx in 0..count {
+                    loop_vars.insert(fn_node.item_var.clone(), items[idx].clone())
+                    loop_vars.insert("loop_index", "$idx")
+                    loop_vars.insert("loop_index1", "${idx + 1u64}")
+                    loop_vars.insert("loop_first", if idx == 0u64 { "true" } else { "false" })
+                    loop_vars.insert("loop_last", if idx + 1u64 == count { "true" } else { "false" })
+                    render_nodes(input, v, fn_node.body.view_of(), loop_vars, file_label, depth + 1u64, false, mut interp_cache, mut cond_cache, mut out)?
                 }
             }
         }
@@ -1078,11 +1426,17 @@ pub fn render_str(
     vars: std.OrderedMap<str, str>,
     file_label: str,
 ) -> str fails { zpkg.error.ZpkgError } {
-    let toks = lex_template(input, file_label)?
+    let v: [u8] = input
+    if !has_template_tags_str(input, v) {
+        return input.clone()
+    }
+    let toks = lex_template(input, v, file_label)?
     let pos: u64 = 0
-    let (nodes, _, _) = parse_nodes(toks.view_of(), mut pos, false, 0u64, file_label)?
+    let (nodes, _, _, _) = parse_nodes(input, v, toks.view_of(), mut pos, 0u8, 0u64, file_label)?
     let out = std.bytes.Bytes.with_capacity(input.len())
-    render_nodes(nodes.view_of(), vars, file_label, 0u64, mut out)?
+    let interp_cache = Map.new<str, str>()
+    let cond_cache = Map.new<str, bool>()
+    render_nodes(input, v, nodes.view_of(), vars, file_label, 0u64, true, mut interp_cache, mut cond_cache, mut out)?
     out.to_str() catch {
         std.Malformed { .. } => fail zpkg.error.ZpkgError.TemplateError {
             file: file_label.clone(),
@@ -1096,8 +1450,7 @@ pub fn validate_rel_path(rendered: str) -> str fails { zpkg.error.ZpkgError } {
     if rendered.is_empty() || rendered.starts_with("/") || rendered.contains("\\") {
         fail zpkg.error.ZpkgError.PathTraversal { path: rendered.clone() }
     }
-    let raw = std.bytes.of_str(rendered)
-    let v = raw.view_of()
+    let v: [u8] = rendered
     for b in v {
         if b == 0u8 {
             fail zpkg.error.ZpkgError.PathTraversal { path: rendered.clone() }
@@ -1135,4 +1488,38 @@ pub fn is_binary_bytes(bytes: [u8]) -> bool {
         }
     }
     diff.is_binary(bytes)
+}
+
+// Single-pass scan for template rendering: returns (has_nul_in_head, has_template_tags)
+pub fn scan_file_bytes(bytes: [u8]) -> (bool, bool) {
+    let n = bytes.len()
+    let head_limit = std.num.min(n, 8192u64)
+    let has_tags = false
+    let i: u64 = 0
+    while i < head_limit {
+        let b = bytes[i]
+        if b == 0u8 {
+            return (true, false)
+        }
+        if !has_tags && b == 123u8 && i + 1u64 < n {
+            let nxt = bytes[i + 1u64]
+            if nxt == 123u8 || nxt == 37u8 {
+                has_tags = true
+            }
+        }
+        i += 1u64
+    }
+    if !has_tags {
+        while i + 1u64 < n {
+            if bytes[i] == 123u8 {
+                let nxt = bytes[i + 1u64]
+                if nxt == 123u8 || nxt == 37u8 {
+                    has_tags = true
+                    break
+                }
+            }
+            i += 1u64
+        }
+    }
+    (false, has_tags)
 }

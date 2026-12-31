@@ -1,0 +1,170 @@
+namespace zpkg.perf_bench
+
+priv fn make_sample_vars() -> std.OrderedMap<str, str> {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("project_name", "ultra-fast-service")
+    vars.insert("enable_metrics", "true")
+    vars.insert("region", "us-east")
+    vars.insert("author", "Kurohi Team")
+    vars
+}
+
+priv fn make_large_template(repeats: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(repeats * 260u64)
+    for i in 0..repeats {
+        out.push_str("// Module ")
+        out.push_u64(i)
+        out.push_str(": {{ project_name | pascal }} ({{ project_name | snake }}) by {{ author }}\n")
+        out.push_str("{% if enable_metrics %}export const M_")
+        out.push_u64(i)
+        out.push_str(" = \"{{ project_name | kebab }}\";\n{% endif %}\n")
+        out.push_str("{% if region == \"us-east\" %}export const R_")
+        out.push_u64(i)
+        out.push_str(" = \"{{ region | upper }}\";\n{% else %}export const R_")
+        out.push_u64(i)
+        out.push_str(" = \"{{ region | lower }}\";\n{% endif %}\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn make_static_doc(repeats: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(repeats * 80u64)
+    for i in 0..repeats {
+        out.push_str("Static source line without template tags number ")
+        out.push_u64(i)
+        out.push_str(" with normal code and { single_braces }.\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn bench_template_render_large(mut b: std.perf.Bencher) -> u64 {
+    let vars = make_sample_vars()
+    let tpl = make_large_template(150u64)
+    let last: u64 = 0u64
+    while b.step() {
+        let rendered = match try zpkg.template.render_str(tpl, vars, "bench.ts") {
+            .Ok(s) => s,
+            .Err(e) => e.code(),
+        }
+        last = rendered.len()
+    }
+    last
+}
+
+pub fn bench_template_render_static_64kb(mut b: std.perf.Bencher) -> u64 {
+    let vars = make_sample_vars()
+    let doc = make_static_doc(800u64)
+    let last: u64 = 0u64
+    while b.step() {
+        let rendered = match try zpkg.template.render_str(doc, vars, "static.ts") {
+            .Ok(s) => s,
+            .Err(e) => e.code(),
+        }
+        last = rendered.len()
+    }
+    last
+}
+
+pub fn bench_glob_match_deep(mut b: std.perf.Bencher) -> u64 {
+    let patterns: Vec<str> = [
+        "**/node_modules/**",
+        "src/**/components/**/*.tsx",
+        "apps/*/src/**/lib/*.ts",
+        "zdocs/**/*.md",
+    ]
+    let paths: Vec<str> = [
+        "src/features/billing/components/cards/InvoiceCard.tsx",
+        "apps/web/src/modules/auth/lib/session.ts",
+        "zdocs/packages/drizzle.md",
+        "src/utils/plain.js",
+    ]
+    let last: u64 = 0u64
+    while b.step() {
+        let hits: u64 = 0u64
+        for p in paths {
+            if zpkg.glob.matches_any(patterns.view_of(), p) {
+                hits = hits.wrapping_add(1u64)
+            }
+        }
+        last = hits
+    }
+    last
+}
+
+priv fn make_json_deps(prefix: str, count: u64, ver: str) -> std.json.Value {
+    let b = std.bytes.Bytes.with_capacity(count * 40u64)
+    b.push_str("{\"name\":\"demo\",\"dependencies\":{")
+    for i in 0..count {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_str("\"")
+        b.push_str(prefix)
+        b.push_u64(i)
+        b.push_str("\":\"")
+        b.push_str(ver)
+        b.push_str("\"")
+    }
+    b.push_str("}}")
+    let raw = std.text.from_utf8_lossy(b.view_of())
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.object().finish() }
+}
+
+pub fn bench_json_3way_merge(mut b: std.perf.Bencher) -> u64 {
+    let base = make_json_deps("pkg-", 60u64, "^1.0.0")
+    let local = make_json_deps("pkg-", 60u64, "^1.0.0")
+    let target = make_json_deps("pkg-", 60u64, "^2.0.0")
+    let last: u64 = 0u64
+    while b.step() {
+        let (merged, conflicts) = zpkg.drift.merge_json_3way(base, local, target)
+        last = conflicts.len() + if merged.is_object() { 1u64 } else { 0u64 }
+    }
+    last
+}
+
+pub fn bench_deep_json_merge(mut b: std.perf.Bencher) -> u64 {
+    let base = make_json_deps("base-", 60u64, "^1.0.0")
+    let overlay = make_json_deps("layer-", 40u64, "^2.0.0")
+    let last: u64 = 0u64
+    while b.step() {
+        let merged = zpkg.layers.deep_json_merge(base, overlay)
+        last = if merged.is_object() { 1u64 } else { 0u64 }
+    }
+    last
+}
+
+pub fn bench_append_3way_merge(mut b: std.perf.Bencher) -> u64 {
+    let base_b = std.bytes.Bytes.new()
+    let local_b = std.bytes.Bytes.new()
+    let target_b = std.bytes.Bytes.new()
+    for i in 0..80u64 {
+        base_b.push_str("KEY_")
+        base_b.push_u64(i)
+        base_b.push_str("=1\n")
+        local_b.push_str("KEY_")
+        local_b.push_u64(i)
+        local_b.push_str("=1\n")
+        if i >= 20u64 {
+            target_b.push_str("KEY_")
+            target_b.push_u64(i)
+            target_b.push_str("=1\n")
+        }
+    }
+    for j in 0..40u64 {
+        local_b.push_str("USER_KEY_")
+        local_b.push_u64(j)
+        local_b.push_str("=custom\n")
+        target_b.push_str("NEW_KEY_")
+        target_b.push_u64(j)
+        target_b.push_str("=2\n")
+    }
+    let base_s = std.text.from_utf8_lossy(base_b.view_of())
+    let local_s = std.text.from_utf8_lossy(local_b.view_of())
+    let target_s = std.text.from_utf8_lossy(target_b.view_of())
+    let last: u64 = 0u64
+    while b.step() {
+        let out = zpkg.drift.merge_append_3way(base_s, local_s, target_s)
+        last = out.len()
+    }
+    last
+}

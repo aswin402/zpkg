@@ -1,5 +1,7 @@
 namespace zpkg.manifest
 
+pub const ZPKG_VERSION: str = "0.5.0"
+
 @derive(Copy, std.Eq, std.Show)
 pub enum StackKind {
     Project,
@@ -47,6 +49,7 @@ pub struct VarDef {
     pub required: bool,
     pub options: Vec<str>,
     pub validate: str,
+    pub when_expr: str = "",
 }
 
 @derive(std.Eq, std.Show)
@@ -177,20 +180,19 @@ pub fn merge_stack_context(base: StackContext, overlay: StackContext) -> StackCo
 }
 
 pub fn merge_doc_topics(base: Vec<DocTopicDef>, overlay: Vec<DocTopicDef>) -> Vec<DocTopicDef> {
-    let out: Vec<DocTopicDef> = []
+    let out = Vec.with_capacity<DocTopicDef>(base.len() + overlay.len())
+    let idx_map = Map.new<str, u64>()
     for t in base {
+        let pos = out.len()
+        idx_map.insert(t.path.clone(), pos)
         out.push(t.clone())
     }
     for t in overlay {
-        let found: Option<u64> = .None
-        for i in 0..out.len() {
-            if out[i].path == t.path {
-                found = .Some(i)
-            }
-        }
-        if found is .Some(idx) {
+        if idx_map.lookup(t.path) is .Some(idx) {
             let _ = out.replace(idx, t.clone()) catch { NotFound { .. } => t.clone() }
         } else {
+            let pos = out.len()
+            idx_map.insert(t.path.clone(), pos)
             out.push(t.clone())
         }
     }
@@ -212,6 +214,10 @@ pub struct StackManifest {
     pub hooks: Vec<HookDef>,
     pub docs: DocsConfig,
     pub context: StackContext,
+    pub min_zpkg_version: str = "",
+    pub provides: Vec<str> = [],
+    pub requires_caps: Vec<str> = [],
+    pub conflicts: Vec<str> = [],
 }
 
 @derive(std.Eq, std.Show)
@@ -264,6 +270,7 @@ pub struct AppliedEntry {
     pub docs_auto_index: bool = true,
     pub context: StackContext = StackContext.empty(),
     pub docs_topics: Vec<DocTopicDef> = [],
+    pub provides: Vec<str> = [],
 }
 
 @derive(std.Eq, std.Show)
@@ -464,6 +471,18 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
     let kind = parse_stack_kind(kind_raw, path_label)?
     let description = doc.get_str("description") ?? ""
     let categories = read_str_list(doc, "categories", path_label)?
+    let min_zpkg_version = (get_opt_str_strict(doc, "min_zpkg_version", path_label)? ?? "").trim()
+    if !min_zpkg_version.is_empty() {
+        let _ = semver.Version.parse(min_zpkg_version) catch {
+            e => fail zpkg.error.ZpkgError.InvalidManifest {
+                path: path_label.clone(),
+                msg: "invalid semver min_zpkg_version '$min_zpkg_version': $e",
+            }
+        }
+    }
+    let provides = read_str_list(doc, "provides", path_label)?
+    let requires_caps = read_str_list(doc, "requires", path_label)?
+    let conflicts = read_str_list(doc, "conflicts", path_label)?
 
     // [[layers]]
     let layers: Vec<LayerRef> = []
@@ -532,6 +551,7 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
                             }
                         }
                     }
+                    let vwhen = (get_opt_str_strict(item, "when", path_label)? ?? "").trim()
                     vars.push(VarDef {
                         name: vname,
                         var_type: vtype,
@@ -540,6 +560,7 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
                         required,
                         options,
                         validate,
+                        when_expr: vwhen,
                     })
                 }
             }
@@ -704,7 +725,93 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
             packages: move ctx_packages,
             notes: ctx_notes,
         },
+        min_zpkg_version,
+        provides,
+        requires_caps,
+        conflicts,
     }
+}
+
+pub fn check_min_zpkg_version(manifest: StackManifest) fails { zpkg.error.ZpkgError } {
+    if manifest.min_zpkg_version.is_empty() {
+        return
+    }
+    let cur = semver.Version.parse(ZPKG_VERSION) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: "zpkg", msg: "invalid current version '$ZPKG_VERSION': $e" }
+    }
+    let req = semver.Version.parse(manifest.min_zpkg_version) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest {
+            path: manifest.name.clone(),
+            msg: "invalid min_zpkg_version '${manifest.min_zpkg_version}': $e",
+        }
+    }
+    if semver.Version.cmp_precedence(cur, req) == Ordering.Less {
+        fail zpkg.error.ZpkgError.InvalidManifest {
+            path: manifest.name.clone(),
+            msg: "stack '${manifest.name}' requires zpkg >= ${manifest.min_zpkg_version} (current zpkg is $ZPKG_VERSION)",
+        }
+    }
+}
+
+pub fn parse_vars_file(text: str, path_label: str) -> std.OrderedMap<str, str> fails { zpkg.error.ZpkgError } {
+    let out = std.OrderedMap.new<str, str>()
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let is_json = path_label.ends_with(".json") || trimmed.starts_with("{")
+    if is_json {
+        let root = std.json.Value.parse(trimmed) catch {
+            e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid JSON vars file: $e" }
+        }
+        match root {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    match values[i] {
+                        .Str { value: s } => out.insert(move k, s.clone()),
+                        .Bool { value: b } => out.insert(move k, if b { "true" } else { "false" }),
+                        .Number { .. } => out.insert(move k, values[i].encode()),
+                        _ => fail zpkg.error.ZpkgError.InvalidManifest {
+                            path: path_label.clone(),
+                            msg: "vars file key '$k' must be a scalar (string, number, or boolean)",
+                        },
+                    }
+                }
+            }
+            _ => fail zpkg.error.ZpkgError.InvalidManifest {
+                path: path_label.clone(),
+                msg: "JSON vars file root must be an object",
+            },
+        }
+        return out
+    }
+    let doc = toml.parse(trimmed) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "invalid TOML vars file: $e" }
+    }
+    match doc {
+        .Table { entries } => {
+            for entry in entries {
+                match entry.value {
+                    .Table { entries: sub_entries } => {
+                        for se in sub_entries {
+                            let s = toml_scalar_to_str(se.value, path_label, "${entry.key}.${se.key}")?
+                            out.insert("${entry.key}.${se.key}", move s)
+                        }
+                    }
+                    other => {
+                        let s = toml_scalar_to_str(other, path_label, entry.key)?
+                        out.insert(entry.key.clone(), move s)
+                    }
+                }
+            }
+        }
+        _ => fail zpkg.error.ZpkgError.InvalidManifest {
+            path: path_label.clone(),
+            msg: "TOML vars file root must be a table",
+        },
+    }
+    out
 }
 
 pub fn parse_catalog_toml(text: str, path_label: str) -> TapCatalog fails { zpkg.error.ZpkgError } {
@@ -926,6 +1033,11 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                             _ => {}
                         }
                     }
+                    let provides = if item.get_view("provides") is .Some(pv) {
+                        json_read_str_vec(pv)
+                    } else {
+                        []
+                    }
                     applied.push(AppliedEntry {
                         id,
                         kind,
@@ -943,6 +1055,7 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                         docs_auto_index,
                         context: move context,
                         docs_topics,
+                        provides,
                     })
                 }
             }
@@ -1047,6 +1160,13 @@ pub fn encode_project_lock(lock: ProjectLock) -> str {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    if !entry.provides.is_empty() {
+                        w.field_array("provides") { mut w =>
+                            for cap in entry.provides {
+                                w.str(cap)
                             }
                         }
                     }

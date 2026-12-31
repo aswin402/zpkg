@@ -132,3 +132,40 @@ test "template handles quoted delimiters, short-circuit and/or, raw trim isolati
     assert render_str("{% if\tflag %}ok{% endif %}", vars, "w.txt")? == "ok"
     assert render_str("{{ uni | snake }}", vars, "u.txt")? == "café_app"
 }
+
+test "for loops iterate comma/newline items with loop metadata and new filters work" {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("routes", "users, orders, billing")
+    vars.insert("empty_val", "")
+    vars.insert("title_src", "my-awesome_service")
+    vars.insert("raw_str", "say \"hi\"\nnext")
+    vars.insert("block", "a\nb")
+
+    let tpl = "{% for r in routes %}{{ loop_index1 }}:{{ r | pascal }}{% if not loop_last %}, {% endif %}{% endfor %}"
+    assert render_str(tpl, vars, "loop.ts")? == "1:Users, 2:Orders, 3:Billing"
+
+    // Empty list renders empty
+    assert render_str("{% for r in empty_val %}X{% endfor %}", vars, "empty.ts")? == ""
+
+    // Nested if inside loop with loop_first
+    let tpl2 = "{% for r in routes %}{% if loop_first %}[{% endif %}{{ r }}{% if loop_last %}]{% else %}|{% endif %}{% endfor %}"
+    assert render_str(tpl2, vars, "loop2.ts")? == "[users|orders|billing]"
+
+    // New filters: json, title, default, indent
+    assert render_str("{{ raw_str | json }}", vars, "f.txt")? == "\"say \\\"hi\\\"\\nnext\""
+    assert render_str("{{ title_src | title }}", vars, "f.txt")? == "My Awesome Service"
+    assert render_str("{{ empty_val | default(\"fallback\") }}", vars, "f.txt")? == "fallback"
+    assert render_str("{{ title_src | default(\"fallback\") }}", vars, "f.txt")? == "my-awesome_service"
+    assert render_str("{{ block | indent(\"  \") }}", vars, "f.txt")? == "  a\n  b"
+
+    // Nested loops preserve outer loop metadata and newline-separated items
+    vars.insert("groups", "alpha\nbeta")
+    vars.insert("items", "x,y")
+    let nested = "{% for g in groups %}{{ loop_index1 }}:{{ g }}({% for it in items %}{{ it }}{% if not loop_last %}-{% endif %}{% endfor %}){% if not loop_last %};{% endif %}{% endfor %}"
+    assert render_str(nested, vars, "nested.txt")? == "1:alpha(x-y);2:beta(x-y)"
+
+    // Error cases: unclosed for, stray endfor, mismatched if/endfor
+    assert (try render_str("{% for x in items %}{{ x }}", vars, "e.txt")).is_err()
+    assert (try render_str("{% endfor %}", vars, "e.txt")).is_err()
+    assert (try render_str("{% if true %}{% endfor %}", vars, "e.txt")).is_err()
+}

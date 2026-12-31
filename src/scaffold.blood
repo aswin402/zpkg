@@ -107,6 +107,128 @@ priv fn remove_temp_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
+priv fn check_no_symlink_segments_cached(
+    base_dir: str,
+    rel_path: str,
+    mut checked_dirs: Set<str>,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let parts = rel_path.split("/")
+    let n = parts.len()
+    let cur = base_dir.clone()
+    for i in 0..n {
+        let part = parts[i]
+        if part.is_empty() || part == "." {
+            continue
+        }
+        cur = std.path.join(cur, part)
+        let is_parent = i + 1u64 < n
+        if is_parent && checked_dirs.contains(cur) {
+            continue
+        }
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: cur }
+                }
+                if is_parent && st.kind == std.sys.FileKind.Dir {
+                    let _ = checked_dirs.insert(cur.clone())
+                }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    return
+                }
+                fail zpkg.error.io_err("lstat '$cur'", e)
+            }
+        }
+    }
+}
+
+priv fn write_new_file_direct(
+    path: str,
+    bytes: [u8],
+    executable: bool,
+    mut created_dirs: Set<str>,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "." }
+    if !parent.is_empty() && parent != "." && !created_dirs.contains(parent) {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail zpkg.error.io_err("create parent dir '$parent'", e)
+        }
+        let _ = created_dirs.insert(parent.clone())
+    }
+    let mode: u32 = if executable { 493u32 } else { 420u32 }
+    // O_CREAT|O_EXCL refuses symlinks and pre-existing files atomically in 1 directory op
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mode) catch {
+        e => fail zpkg.error.io_err("create file '$path'", e)
+    }
+    let wres = try std.sys.Fs.write_all(fd, bytes)
+    let cres = try std.sys.Fs.close(move fd)
+    match wres {
+        .Ok(_) => {}
+        .Err(e) => {
+            remove_temp_quiet(path)
+            fail zpkg.error.io_err("write file '$path'", e)
+        }
+    }
+    match cres {
+        .Ok(_) => {}
+        .Err(e) => {
+            remove_temp_quiet(path)
+            fail zpkg.error.io_err("close file '$path'", e)
+        }
+    }
+}
+
+priv fn write_file_bytes_cached(
+    path: str,
+    bytes: [u8],
+    executable: bool,
+    mut created_dirs: Set<str>,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "." }
+    if !parent.is_empty() && parent != "." && !created_dirs.contains(parent) {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail zpkg.error.io_err("create parent dir '$parent'", e)
+        }
+        let _ = created_dirs.insert(parent.clone())
+    }
+    if executable {
+        let leaf = std.path.file_name(path) catch { NotFound { .. } => "exec" }
+        let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+        let tmp_path = std.path.join(parent, ".zpkg-tmp-$leaf-$pid-$nonce")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), std.sys.OpenHow.CreateNew, 493u32) catch {
+            e => fail zpkg.error.io_err("create temp executable file '$tmp_path'", e)
+        }
+        let wres = try std.sys.Fs.write_all(fd, bytes)
+        let cres = try std.sys.Fs.close(move fd)
+        match wres {
+            .Ok(_) => {}
+            .Err(e) => {
+                remove_temp_quiet(tmp_path)
+                fail zpkg.error.io_err("write executable file '$path'", e)
+            }
+        }
+        match cres {
+            .Ok(_) => {}
+            .Err(e) => {
+                remove_temp_quiet(tmp_path)
+                fail zpkg.error.io_err("close executable file '$path'", e)
+            }
+        }
+        std.sys.Fs.rename(tmp_path, path) catch {
+            e => {
+                remove_temp_quiet(tmp_path)
+                fail zpkg.error.io_err("publish executable file '$path'", e)
+            }
+        }
+    } else {
+        std.sys.Fs.write_atomic(path, bytes) catch {
+            e => fail zpkg.error.io_err("write file '$path'", e)
+        }
+    }
+}
+
 pub fn write_file_bytes(
     path: str,
     bytes: [u8],
@@ -680,18 +802,28 @@ pub fn run_new(
 
     let tracked_files = std.OrderedMap.new<str, zpkg.manifest.TrackedFile>()
     let snap_files = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
-    let file_keys: Vec<str> = []
+    let file_keys = Vec.with_capacity<str>(composed.files.len())
     composed.files.for_each { k, _ => file_keys.push(k.clone()) }
+    let checked_dirs = Set.new<str>()
+    let created_dirs = Set.new<str>()
+    let _ = created_dirs.insert(target_dir.clone())
+    let composed_files = composed.files
     for rel in file_keys {
-        check_no_symlink_segments(target_dir, rel)?
-        let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
+        if dir_existed {
+            check_no_symlink_segments_cached(target_dir, rel, mut checked_dirs)?
+        }
+        let .Some(vf) = composed_files.remove(rel) else { continue }
         let dest = std.path.join(target_dir, rel)
-        write_file_bytes(dest, vf.bytes.view_of(), vf.executable)?
+        if !dir_existed {
+            write_new_file_direct(dest, vf.bytes.view_of(), vf.executable, mut created_dirs)?
+        } else {
+            write_file_bytes_cached(dest, vf.bytes.view_of(), vf.executable, mut created_dirs)?
+        }
         file_actions.push(FileAction { path: rel.clone(), action: "create" })
         let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
         tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.Replace })
         snap_files.insert(rel.clone(), zpkg.source.SnapshotFile {
-            bytes: vf.bytes.clone(),
+            bytes: move vf.bytes,
             is_binary: vf.is_binary,
             executable: vf.executable,
             mode: zpkg.manifest.MergeMode.Replace,
@@ -721,12 +853,14 @@ pub fn run_new(
                 docs_auto_index: composed.docs_auto_index,
                 context: composed.context.clone(),
                 docs_topics: composed.docs_topics.clone(),
+                provides: composed.root_manifest.provides.clone(),
             },
         ],
     }
     let lock_json = zpkg.manifest.encode_project_lock(lock)
-    write_file_bytes(std.path.join(target_dir, "zpkg.json"), std.bytes.of_str(lock_json).view_of(), false)?
-    zpkg.zdocs.maybe_sync_docs_after_write(target_dir, composed.docs_dir, composed.docs_auto_index)?
+    let lock_b: [u8] = lock_json
+    write_file_bytes_cached(std.path.join(target_dir, "zpkg.json"), lock_b, false, mut created_dirs)?
+    zpkg.zdocs.maybe_sync_docs_with_lock(target_dir, lock, composed.docs_dir, composed.docs_auto_index)?
 
     execute_installs(composed.installs, target_dir, opts, mut cmd_actions, mut warnings)?
     execute_hooks_for_phase(composed.hooks, .PostCreate, target_dir, live_hook_opts, mut cmd_actions, mut warnings)?
@@ -739,6 +873,61 @@ pub fn run_new(
         files: file_actions,
         commands: cmd_actions,
         warnings,
+    }
+}
+
+priv fn check_stack_contracts(
+    manifest: zpkg.manifest.StackManifest,
+    lock: zpkg.manifest.ProjectLock,
+    project_dir: str,
+    force: bool,
+) needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    if force || (manifest.requires_caps.is_empty() && manifest.conflicts.is_empty()) {
+        return
+    }
+    let provided = Set.new<str>()
+    for existing in lock.applied {
+        let _ = provided.insert(existing.id.clone())
+        for p in existing.provides {
+            let _ = provided.insert(p.clone())
+        }
+        for l in existing.layers {
+            let _ = provided.insert(l.id.clone())
+        }
+    }
+    for req in manifest.requires_caps {
+        if req.starts_with("file:") {
+            let raw_rel = req[5u64..req.len()].trim()
+            let safe_rel = zpkg.source_parse.validate_contained_relpath(raw_rel, false, "requires '$req'")?
+            if safe_rel.is_empty() {
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path: manifest.name.clone(),
+                    msg: "invalid file requirement '$req' in stack '${manifest.name}'",
+                }
+            }
+            check_no_symlink_segments(project_dir, safe_rel)?
+            let full = std.path.join(project_dir, safe_rel)
+            let ok = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+            if !ok {
+                fail zpkg.error.ZpkgError.InvalidManifest {
+                    path: manifest.name.clone(),
+                    msg: "stack '${manifest.name}' requires file '$safe_rel' in '$project_dir' (pass --force to override)",
+                }
+            }
+        } else if !provided.contains(req) {
+            fail zpkg.error.ZpkgError.InvalidManifest {
+                path: manifest.name.clone(),
+                msg: "stack '${manifest.name}' requires '$req', which is not provided by any applied stack in zpkg.json (pass --force to override)",
+            }
+        }
+    }
+    for conf in manifest.conflicts {
+        if provided.contains(conf) {
+            fail zpkg.error.ZpkgError.InvalidManifest {
+                path: manifest.name.clone(),
+                msg: "stack '${manifest.name}' conflicts with '$conf' already present in zpkg.json (pass --force to override)",
+            }
+        }
     }
 }
 
@@ -798,14 +987,26 @@ pub fn run_apply(
             }
         }
     }
+    check_stack_contracts(composed.root_manifest, lock, project_dir, opts.force)?
 
-    // Preflight: check symlinks, file kinds, replace conflicts, and UTF-8/JSON validity BEFORE mutating disk
-    let file_keys: Vec<str> = []
+    // Preflight: check symlinks, file kinds, replace conflicts, and UTF-8/JSON validity BEFORE mutating disk.
+    // When no pre_apply hooks run, cache pre-merged Append/JsonMerge bytes so we never read/parse twice.
+    let has_pre_apply_hooks = for ph in composed.hooks {
+        if ph.hook.phase == zpkg.manifest.HookPhase.PreApply {
+            break true
+        }
+    } else {
+        false
+    }
+    let can_cache_preflight = !opts.dry_run && !has_pre_apply_hooks
+    let preflight_merged = Map.new<str, Vec<u8>>()
+    let preflight_checked_dirs = Set.new<str>()
+    let file_keys = Vec.with_capacity<str>(composed.files.len())
     composed.files.for_each { k, _ => file_keys.push(k.clone()) }
     let refused: Vec<str> = []
     for rel in file_keys {
-        check_no_symlink_segments(project_dir, rel)?
-        let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
+        check_no_symlink_segments_cached(project_dir, rel, mut preflight_checked_dirs)?
+        let .Some(vf) = composed.files.get_view(rel) else { continue }
         let dest = std.path.join(project_dir, rel)
         match try std.sys.Fs.lstat(dest) {
             .Err(e) => {
@@ -828,16 +1029,25 @@ pub fn run_apply(
                     let disk_s = std.text.from_utf8(disk_raw) catch {
                         std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "existing target file is not valid UTF-8" }
                     }
-                    let frag_s = std.text.from_utf8(vf.bytes) catch {
+                    let frag_s = std.text.from_utf8_slice(vf.bytes.view_of()) catch {
                         std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "overlay fragment is not valid UTF-8" }
                     }
                     if vf.merge == zpkg.manifest.MergeMode.JsonMerge {
-                        let _ = std.json.Value.parse(disk_s) catch {
+                        let disk_v = std.json.Value.parse(disk_s) catch {
                             e => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "invalid JSON on disk: $e" }
                         }
-                        let _ = std.json.Value.parse(frag_s) catch {
+                        let frag_v = std.json.Value.parse(frag_s) catch {
                             e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid JSON in overlay: $e" }
                         }
+                        if can_cache_preflight {
+                            let merged = zpkg.layers.deep_json_merge(disk_v, frag_v)
+                            let compact = merged.encode()
+                            let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+                            preflight_merged.insert(rel.clone(), std.bytes.of_str("$pretty\n"))
+                        }
+                    } else if can_cache_preflight {
+                        let combined = zpkg.layers.append_text(disk_s, frag_s)
+                        preflight_merged.insert(rel.clone(), std.bytes.of_str(combined))
                     }
                 }
             }
@@ -903,9 +1113,14 @@ pub fn run_apply(
 
     let tracked_files = std.OrderedMap.new<str, zpkg.manifest.TrackedFile>()
     let snap_files = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
+    let apply_checked_dirs = Set.new<str>()
+    let apply_created_dirs = Set.new<str>()
+    let _ = apply_created_dirs.insert(project_dir.clone())
     for rel in file_keys {
-        check_no_symlink_segments(project_dir, rel)?
-        let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
+        if has_pre_apply_hooks {
+            check_no_symlink_segments_cached(project_dir, rel, mut apply_checked_dirs)?
+        }
+        let .Some(vf) = composed.files.get_view(rel) else { continue }
         let dest = std.path.join(project_dir, rel)
         let existing_stat: Option<std.sys.Stat> = match try std.sys.Fs.lstat(dest) {
             .Ok(st) => {
@@ -923,7 +1138,7 @@ pub fn run_apply(
             }
         }
         let .Some(disk_st) = existing_stat else {
-            write_file_bytes(dest, vf.bytes.view_of(), vf.executable)?
+            write_new_file_direct(dest, vf.bytes.view_of(), vf.executable, mut apply_created_dirs)?
             file_actions.push(FileAction { path: rel.clone(), action: "create" })
             let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
             tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: vf.merge })
@@ -942,7 +1157,7 @@ pub fn run_apply(
                 file_actions.push(FileAction { path: rel.clone(), action: "skip" })
             }
             .Replace => {
-                write_file_bytes(dest, vf.bytes.view_of(), vf.executable)?
+                write_file_bytes_cached(dest, vf.bytes.view_of(), vf.executable, mut apply_created_dirs)?
                 file_actions.push(FileAction { path: rel.clone(), action: "overwrite" })
                 let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
                 tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.Replace })
@@ -954,15 +1169,20 @@ pub fn run_apply(
                 })
             }
             .Append => {
-                let disk_raw = std.sys.Fs.read(dest) catch { e => fail zpkg.error.io_err("read '$dest'", e) }
-                let disk_s = std.text.from_utf8(disk_raw) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "cannot append to non-UTF8 file" }
+                if preflight_merged.get_view(rel) is .Some(cached_b) {
+                    write_file_bytes_cached(dest, cached_b.view_of(), keep_exec, mut apply_created_dirs)?
+                } else {
+                    let disk_raw = std.sys.Fs.read(dest) catch { e => fail zpkg.error.io_err("read '$dest'", e) }
+                    let disk_s = std.text.from_utf8(disk_raw) catch {
+                        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "cannot append to non-UTF8 file" }
+                    }
+                    let frag_s = std.text.from_utf8_slice(vf.bytes.view_of()) catch {
+                        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "append fragment is not valid UTF-8" }
+                    }
+                    let combined = zpkg.layers.append_text(disk_s, frag_s)
+                    let cb: [u8] = combined
+                    write_file_bytes_cached(dest, cb, keep_exec, mut apply_created_dirs)?
                 }
-                let frag_s = std.text.from_utf8(vf.bytes) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "append fragment is not valid UTF-8" }
-                }
-                let combined = zpkg.layers.append_text(disk_s, frag_s)
-                write_file_bytes(dest, std.bytes.of_str(combined).view_of(), keep_exec)?
                 file_actions.push(FileAction { path: rel.clone(), action: "append" })
                 let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
                 tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.Append })
@@ -974,23 +1194,29 @@ pub fn run_apply(
                 })
             }
             .JsonMerge => {
-                let disk_raw = std.sys.Fs.read(dest) catch { e => fail zpkg.error.io_err("read '$dest'", e) }
-                let disk_s = std.text.from_utf8(disk_raw) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "existing JSON file is not valid UTF-8" }
+                if preflight_merged.get_view(rel) is .Some(cached_b) {
+                    write_file_bytes_cached(dest, cached_b.view_of(), keep_exec, mut apply_created_dirs)?
+                } else {
+                    let disk_raw = std.sys.Fs.read(dest) catch { e => fail zpkg.error.io_err("read '$dest'", e) }
+                    let disk_s = std.text.from_utf8(disk_raw) catch {
+                        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "existing JSON file is not valid UTF-8" }
+                    }
+                    let frag_s = std.text.from_utf8_slice(vf.bytes.view_of()) catch {
+                        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "JSON overlay fragment is not valid UTF-8" }
+                    }
+                    let disk_v = std.json.Value.parse(disk_s) catch {
+                        e => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "invalid JSON on disk: $e" }
+                    }
+                    let frag_v = std.json.Value.parse(frag_s) catch {
+                        e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid JSON in overlay: $e" }
+                    }
+                    let merged = zpkg.layers.deep_json_merge(disk_v, frag_v)
+                    let compact = merged.encode()
+                    let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+                    let out_s = "$pretty\n"
+                    let ob: [u8] = out_s
+                    write_file_bytes_cached(dest, ob, keep_exec, mut apply_created_dirs)?
                 }
-                let frag_s = std.text.from_utf8(vf.bytes) catch {
-                    std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "JSON overlay fragment is not valid UTF-8" }
-                }
-                let disk_v = std.json.Value.parse(disk_s) catch {
-                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: dest, msg: "invalid JSON on disk: $e" }
-                }
-                let frag_v = std.json.Value.parse(frag_s) catch {
-                    e => fail zpkg.error.ZpkgError.InvalidManifest { path: rel.clone(), msg: "invalid JSON in overlay: $e" }
-                }
-                let merged = zpkg.layers.deep_json_merge(disk_v, frag_v)
-                let compact = merged.encode()
-                let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
-                write_file_bytes(dest, std.bytes.of_str("$pretty\n").view_of(), keep_exec)?
                 file_actions.push(FileAction { path: rel.clone(), action: "json_merge" })
                 let h = zpkg.digest.blake3_hex(vf.bytes.view_of())
                 tracked_files.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: zpkg.manifest.MergeMode.JsonMerge })
@@ -1022,11 +1248,13 @@ pub fn run_apply(
         docs_auto_index: composed.docs_auto_index,
         context: composed.context.clone(),
         docs_topics: composed.docs_topics.clone(),
+        provides: composed.root_manifest.provides.clone(),
     })
     let (eff_docs_dir, eff_auto_index) = zpkg.zdocs.resolve_lock_docs_settings(lock)
     let lock_json = zpkg.manifest.encode_project_lock(lock)
-    write_file_bytes(lock_path, std.bytes.of_str(lock_json).view_of(), false)?
-    zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?
+    let lb: [u8] = lock_json
+    write_file_bytes_cached(lock_path, lb, false, mut apply_created_dirs)?
+    zpkg.zdocs.maybe_sync_docs_with_lock(project_dir, lock, eff_docs_dir, eff_auto_index)?
 
     execute_installs(composed.installs, project_dir, opts, mut cmd_actions, mut warnings)?
     execute_hooks_for_phase(composed.hooks, .PostApply, project_dir, live_hook_opts, mut cmd_actions, mut warnings)?
@@ -1057,7 +1285,7 @@ pub fn run_show(
     // Use defaults / placeholder values for required vars without defaults so show never fails on prompts
     let preview_vars = std.OrderedMap.new<str, str>()
     for vdef in manifest.vars {
-        if vdef.default_val is .None {
+        if vdef.default_val is .None && vdef.when_expr != "false" {
             let ph = match vdef.var_type {
                 .Bool => "true",
                 .Choice => if !vdef.options.is_empty() { vdef.options[0].clone() } else { "choice" },

@@ -116,6 +116,9 @@ priv fn json_obj_index(keys: buf<str>) -> Map<str, u64> {
 }
 
 priv fn json_eq_semantic(a: std.json.Value, b: std.json.Value) -> bool {
+    if a == b {
+        return true
+    }
     match (a, b) {
         (.Null, .Null) => true,
         (.Bool { value: x }, .Bool { value: y }) => x == y,
@@ -173,6 +176,16 @@ priv fn merge_json_3way_at(
     prefer_upstream: bool,
     mut conflicts: Vec<str>,
 ) -> std.json.Value {
+    // Fast structural equality short-circuits avoid building 3 hash maps on unchanged subtrees
+    if base == target {
+        return local.clone()
+    }
+    if local == base {
+        return target.clone()
+    }
+    if local == target {
+        return target.clone()
+    }
     match (base, local, target) {
         (.Object { keys: bkeys, values: bvals }, .Object { keys: lkeys, values: lvals }, .Object { keys: tkeys, values: tvals }) => {
             let b_idx = json_obj_index(bkeys)
@@ -234,15 +247,19 @@ priv fn merge_json_3way_at(
                         }
                     }
                     (.Some(bv), .Some(tv)) => {
-                        if json_eq_semantic(bv, tv) {
+                        if bv == tv {
+                            out.push(k, lv)
+                        } else if lv == bv || lv == tv {
+                            out.push(k, tv)
+                        } else if bv.is_object() && lv.is_object() && tv.is_object() {
+                            let merged = merge_json_3way_at(kpath, bv, lv, tv, prefer_upstream, mut conflicts)
+                            out.push(k, merged)
+                        } else if json_eq_semantic(bv, tv) {
                             out.push(k, lv)
                         } else if json_eq_semantic(lv, bv) {
                             out.push(k, tv)
                         } else if json_eq_semantic(lv, tv) {
                             out.push(k, tv)
-                        } else if bv.is_object() && lv.is_object() && tv.is_object() {
-                            let merged = merge_json_3way_at(kpath, bv, lv, tv, prefer_upstream, mut conflicts)
-                            out.push(k, merged)
                         } else if prefer_upstream {
                             out.push(k, tv)
                         } else {
@@ -627,10 +644,43 @@ priv fn plan_and_optionally_apply_entry(
     }
     all_paths.sort()
 
+    let need_snapshot_tracking = apply_changes && !opts.dry_run
     let new_tracked = std.OrderedMap.new<str, zpkg.manifest.TrackedFile>()
     let new_snap = std.OrderedMap.new<str, zpkg.source.SnapshotFile>()
 
     for rel in all_paths {
+        let target_view_opt = target_composed.files.get_view(rel)
+        let tracked_mode = if entry.files.get_view(rel) is .Some(tf) {
+            tf.mode
+        } else if target_view_opt is .Some(tv) {
+            tv.merge
+        } else {
+            zpkg.manifest.MergeMode.Replace
+        }
+
+        // Fast path: in 3-way mode, if base == target (upstream unchanged!), skip disk symlink/lstat/read completely!
+        if !two_way {
+            if base_opt is .Some(bmap) {
+                if bmap.get_view(rel) is .Some(bf) {
+                    if target_view_opt is .Some(tv) {
+                        if bf.bytes == tv.bytes {
+                            if need_snapshot_tracking {
+                                let h = zpkg.digest.blake3_hex(tv.bytes.view_of())
+                                new_tracked.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: tracked_mode })
+                                new_snap.insert(rel.clone(), zpkg.source.SnapshotFile {
+                                    bytes: tv.bytes.clone(),
+                                    is_binary: tv.is_binary,
+                                    executable: tv.executable,
+                                    mode: tracked_mode,
+                                })
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
         check_no_symlink_under_project(project_dir, rel)?
         let disk_path = std.path.join(project_dir, rel)
         let local_opt: Option<Vec<u8>> = match try std.sys.Fs.lstat(disk_path) {
@@ -651,30 +701,23 @@ priv fn plan_and_optionally_apply_entry(
         }
         let target_opt = target_composed.files.get_cloned(rel)
 
-        // Determine tracked overlay mode (from existing lock or target rule)
-        let tracked_mode = if entry.files.get_view(rel) is .Some(tf) {
-            tf.mode
-        } else if target_opt is .Some(tv) {
-            tv.merge
-        } else {
-            zpkg.manifest.MergeMode.Replace
-        }
-
         // Skip skip_if_exists paths that were never tracked
-        if tracked_mode == zpkg.manifest.MergeMode.SkipIfExists && entry.files.get_cloned(rel).is_none() && local_opt.is_some() {
+        if tracked_mode == zpkg.manifest.MergeMode.SkipIfExists && entry.files.get_view(rel).is_none() && local_opt.is_some() {
             continue
         }
 
-        // Record new target metadata for snapshot & lock
-        if target_opt is .Some(tv) {
-            let h = zpkg.digest.blake3_hex(tv.bytes.view_of())
-            new_tracked.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: tracked_mode })
-            new_snap.insert(rel.clone(), zpkg.source.SnapshotFile {
-                bytes: tv.bytes.clone(),
-                is_binary: tv.is_binary,
-                executable: tv.executable,
-                mode: tracked_mode,
-            })
+        // Record new target metadata for snapshot & lock only when actually applying
+        if need_snapshot_tracking {
+            if target_opt is .Some(tv) {
+                let h = zpkg.digest.blake3_hex(tv.bytes.view_of())
+                new_tracked.insert(rel.clone(), zpkg.manifest.TrackedFile { hash: move h, mode: tracked_mode })
+                new_snap.insert(rel.clone(), zpkg.source.SnapshotFile {
+                    bytes: tv.bytes.clone(),
+                    is_binary: tv.is_binary,
+                    executable: tv.executable,
+                    mode: tracked_mode,
+                })
+            }
         }
 
         // 2-way fallback when Base snapshot is unavailable
@@ -1060,6 +1103,7 @@ priv fn plan_and_optionally_apply_entry(
                 docs_auto_index: target_composed.docs_auto_index,
                 context: target_composed.context.clone(),
                 docs_topics: target_composed.docs_topics.clone(),
+                provides: target_composed.root_manifest.provides.clone(),
             }
         }
     }
@@ -1125,8 +1169,9 @@ pub fn run_update(
             }
             let (eff_docs_dir, eff_auto_index) = zpkg.zdocs.resolve_lock_docs_settings(step_lock)
             let step_encoded = zpkg.manifest.encode_project_lock(step_lock)
-            zpkg.scaffold.write_file_bytes(lock_path, std.bytes.of_str(step_encoded).view_of(), false)?
-            zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?
+            let sb: [u8] = step_encoded
+            zpkg.scaffold.write_file_bytes(lock_path, sb, false)?
+            zpkg.zdocs.maybe_sync_docs_with_lock(project_dir, step_lock, eff_docs_dir, eff_auto_index)?
         }
 
         // Post-update hooks (skipped when unresolved conflicts exist unless --force)
@@ -1234,7 +1279,8 @@ priv fn collect_ancestor_rel_dirs(rel: str, mut dir_set: Set<str>) {
 
 priv fn depth_of_rel(p: str) -> u64 {
     let d: u64 = 0
-    for b in std.bytes.of_str(p).view_of() {
+    let pb: [u8] = p
+    for b in pb {
         if b == 47u8 {
             d += 1u64
         }
@@ -1355,10 +1401,10 @@ pub fn run_remove(
         let .Some(tf) = entry.files.get_cloned(rel) else { continue }
         check_no_symlink_under_project(project_dir, rel)?
         let disk_path = std.path.join(project_dir, rel)
-        let local_opt: Option<Vec<u8>> = match try std.sys.Fs.lstat(disk_path) {
+        let exists_on_disk = match try std.sys.Fs.lstat(disk_path) {
             .Err(e) => {
                 if e.kind == std.sys.IoKind.NotFound {
-                    .None
+                    false
                 } else {
                     fail zpkg.error.io_err("lstat '$disk_path'", e)
                 }
@@ -1367,15 +1413,30 @@ pub fn run_remove(
                 if st.kind == std.sys.FileKind.Symlink {
                     fail zpkg.error.ZpkgError.SymlinkRejected { path: disk_path }
                 }
-                let b = std.sys.Fs.read(disk_path) catch { e => fail zpkg.error.io_err("read '$disk_path'", e) }
-                .Some(b)
+                true
             }
         }
 
-        let .Some(local_bytes) = local_opt else {
+        if !exists_on_disk {
             results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.AlreadyAbsent, mode: tf.mode })
             continue
         }
+
+        // Fast path for Replace / SkipIfExists: check shared ownership or --force before reading file bytes
+        if tf.mode != zpkg.manifest.MergeMode.JsonMerge && tf.mode != zpkg.manifest.MergeMode.Append {
+            if other_owned.contains(rel) {
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.KeptShared, mode: tf.mode })
+                continue
+            }
+            if opts.force {
+                results.push(RemoveFileResult { path: rel.clone(), action: RemoveFileAction.Deleted, mode: tf.mode })
+                ops.push((rel.clone(), WriteOp.Delete))
+                collect_ancestor_rel_dirs(rel, mut candidate_prune_dirs)
+                continue
+            }
+        }
+
+        let local_bytes = std.sys.Fs.read(disk_path) catch { e => fail zpkg.error.io_err("read '$disk_path'", e) }
 
         if tf.mode == zpkg.manifest.MergeMode.JsonMerge {
             let base_file_opt: Option<zpkg.source.SnapshotFile> = if base_opt is .Some(bmap) {
@@ -1521,8 +1582,9 @@ pub fn run_remove(
         }
         let (eff_docs_dir, eff_auto_index) = zpkg.zdocs.resolve_lock_docs_settings(next_lock)
         let encoded = zpkg.manifest.encode_project_lock(next_lock)
-        zpkg.scaffold.write_file_bytes(lock_path, std.bytes.of_str(encoded).view_of(), false)?
-        zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?
+        let enc_b: [u8] = encoded
+        zpkg.scaffold.write_file_bytes(lock_path, enc_b, false)?
+        zpkg.zdocs.maybe_sync_docs_with_lock(project_dir, next_lock, eff_docs_dir, eff_auto_index)?
     }
 
     RemoveReport {

@@ -252,3 +252,46 @@ test "clean_cache refuses to wipe snapshots when zpkg.json is corrupt and load_s
         assert (try load_snapshot(cfg, "blake3:$hex4")).is_err()
     }
 }
+
+test "packed snapshots round-trip cleanly, verify_snapshot checks pack integrity, and corrupt packs are rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_pack_snap_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        let files = std.OrderedMap.new<str, SnapshotFile>()
+        files.insert("a.txt", SnapshotFile { bytes: std.bytes.of_str("alpha"), is_binary: false, executable: false, mode: zpkg.manifest.MergeMode.Replace })
+        files.insert("dir/b.sh", SnapshotFile { bytes: std.bytes.of_str("#!/bin/sh\necho ok\n"), is_binary: false, executable: true, mode: zpkg.manifest.MergeMode.Append })
+        let digest = save_snapshot(cfg, files)?
+        let hex = digest.strip_prefix("blake3:")?
+        let snap_dir = std.path.join(cfg.snapshots_dir(), hex)
+        assert std.sys.Fs.exists(std.path.join(snap_dir, "pack.bin"))?
+        assert verify_snapshot(cfg, digest.clone())? == .Some(2u64)
+
+        let .Some(loaded) = load_snapshot(cfg, digest.clone())? else { assert false; return }
+        assert loaded.len() == 2u64
+        assert std.text.from_utf8(loaded.get("a.txt")?.bytes)? == "alpha"
+        assert loaded.get("dir/b.sh")?.executable
+        assert loaded.get("dir/b.sh")?.mode == zpkg.manifest.MergeMode.Append
+
+        // Corrupt out-of-bounds offset/len in packed manifest must fail cleanly
+        let hex_oob = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let sdir_oob = std.path.join(cfg.snapshots_dir(), hex_oob)
+        std.sys.Fs.make_dir_all(sdir_oob)?
+        std.sys.Fs.write_atomic(std.path.join(sdir_oob, "pack.bin"), std.bytes.of_str("tiny").view_of())?
+        let oob_m = r#"{"pack": "pack.bin", "files": [{"path": "a.txt", "is_binary": false, "executable": false, "mode": "replace", "offset": 2, "len": 100}]}"#
+        std.sys.Fs.write_atomic(std.path.join(sdir_oob, "manifest.json"), std.bytes.of_str(oob_m).view_of())?
+        assert (try load_snapshot(cfg, "blake3:$hex_oob")).is_err()
+        assert (try verify_snapshot(cfg, "blake3:$hex_oob")).is_err()
+
+        // Legacy per-file blobs/ snapshot remains readable
+        let hex_leg = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        let sdir_leg = std.path.join(cfg.snapshots_dir(), hex_leg)
+        std.sys.Fs.make_dir_all(std.path.join(sdir_leg, "blobs"))?
+        std.sys.Fs.write_atomic(std.path.join(sdir_leg, "blobs/0.bin"), std.bytes.of_str("legacy").view_of())?
+        let leg_m = r#"{"files": [{"path": "old.txt", "is_binary": false, "executable": false, "mode": "replace", "blob": "0.bin"}]}"#
+        std.sys.Fs.write_atomic(std.path.join(sdir_leg, "manifest.json"), std.bytes.of_str(leg_m).view_of())?
+        let .Some(leg_loaded) = load_snapshot(cfg, "blake3:$hex_leg")? else { assert false; return }
+        assert std.text.from_utf8(leg_loaded.get("old.txt")?.bytes)? == "legacy"
+    }
+}

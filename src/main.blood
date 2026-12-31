@@ -1,7 +1,7 @@
 namespace zpkg
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
         zpkg.cli_args.run_cli_interactive(std.os.args())
     }
 }

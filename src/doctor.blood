@@ -410,7 +410,7 @@ priv fn check_project_lock(cfg: zpkg.config.GlobalConfig, project_dir: str) -> C
     let missing_files: u64 = 0
     for entry in lock.applied {
         if !entry.base_snapshot.is_empty() {
-            match try zpkg.source.load_snapshot(cfg, entry.base_snapshot) {
+            match try zpkg.source.verify_snapshot(cfg, entry.base_snapshot) {
                 .Ok(.Some(_)) => {}
                 .Ok(.None) => {
                     if entry.rev.is_empty() {
@@ -583,7 +583,7 @@ priv fn check_zdocs(dir: str) -> CheckItem needs { std.sys.Fs } {
         }
     }
 
-    let (_, topics) = match try zpkg.zdocs.list_docs(dir, .None) {
+    let topics = match try zpkg.zdocs.list_docs_with_lock(dir, docs_dir, lock_opt.clone(), .None) {
         .Ok(res) => res,
         .Err(e) => {
             return CheckItem {

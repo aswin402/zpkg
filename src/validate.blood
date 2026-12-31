@@ -47,8 +47,7 @@ priv fn is_closing_fence(trimmed: str, open_ch: u8, open_len: u64) -> bool {
 }
 
 priv fn scan_inline_links_on_line(line: str, mut links: Vec<str>) {
-    let raw = std.bytes.of_str(line)
-    let v = raw.view_of()
+    let v: [u8] = line
     let len = v.len()
     let i: u64 = 0
     while i < len {
@@ -205,8 +204,9 @@ priv fn scan_inline_links_on_line(line: str, mut links: Vec<str>) {
     }
 }
 
-priv fn extract_md_links(content: str) -> Vec<str> {
+priv fn inspect_markdown_doc(content: str) -> (bool, Vec<str>) {
     let links: Vec<str> = []
+    let has_h1 = false
     let lines = content.lines()
     let line_idx: u64 = 0
     // Skip optional leading YAML frontmatter (`---` ... `---` or `...`)
@@ -240,9 +240,14 @@ priv fn extract_md_links(content: str) -> Vec<str> {
             fence_len = n
             continue
         }
-        scan_inline_links_on_line(raw_line, mut links)
+        if !has_h1 && trimmed.starts_with("# ") && trimmed.len() > 2u64 {
+            has_h1 = true
+        }
+        if raw_line.contains("](") {
+            scan_inline_links_on_line(raw_line, mut links)
+        }
     }
-    links
+    (has_h1, links)
 }
 
 priv fn strip_link_anchor(target: str) -> str {
@@ -263,8 +268,7 @@ priv fn is_rfc3986_scheme_char(b: u8) -> bool {
 
 priv fn has_uri_scheme(target: str) -> bool {
     // RFC 3986: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":" (min 2 chars to avoid Windows drive C:)
-    let raw = std.bytes.of_str(target)
-    let v = raw.view_of()
+    let v: [u8] = target
     if v.len() < 3u64 || !is_ascii_alpha(v[0]) {
         return false
     }
@@ -287,45 +291,6 @@ priv fn is_external_or_anchor_link(target: str) -> bool {
         || target.starts_with("#")
         || target.starts_with("//")
         || has_uri_scheme(target)
-}
-
-priv fn has_h1_heading(content: str) -> bool {
-    let lines = content.lines()
-    let line_idx: u64 = 0
-    if !lines.is_empty() && lines[0].trim() == "---" {
-        let j: u64 = 1
-        while j < lines.len() {
-            let t = lines[j].trim()
-            if t == "---" || t == "..." {
-                line_idx = j + 1u64
-                break
-            }
-            j += 1u64
-        }
-    }
-    let in_code = false
-    let fence_ch: u8 = 0u8
-    let fence_len: u64 = 0u64
-    while line_idx < lines.len() {
-        let t = lines[line_idx].trim()
-        line_idx += 1u64
-        if in_code {
-            if is_closing_fence(t, fence_ch, fence_len) {
-                in_code = false
-            }
-            continue
-        }
-        if fence_marker(t) is .Some((ch, n)) {
-            in_code = true
-            fence_ch = ch
-            fence_len = n
-            continue
-        }
-        if t.starts_with("# ") && t.len() > 2u64 {
-            return true
-        }
-    }
-    false
 }
 
 priv fn validate_stack_resolved(
@@ -363,7 +328,7 @@ priv fn validate_stack_resolved(
 
     let preview_vars = std.OrderedMap.new<str, str>()
     for vdef in manifest.vars {
-        if vdef.default_val is .None {
+        if vdef.default_val is .None && vdef.when_expr != "false" {
             let ph = match vdef.var_type {
                 .Bool => "true",
                 .Choice => if !vdef.options.is_empty() { vdef.options[0].clone() } else { "choice" },
@@ -419,21 +384,21 @@ priv fn validate_stack_resolved(
             continue
         }
         docs_checked += 1u64
-        let vf = composed.files.get(rel) catch { NotFound { .. } => continue }
-        let content = std.text.from_utf8(vf.bytes) catch {
+        let .Some(vf) = composed.files.get_view(rel) else { continue }
+        let content = std.text.from_utf8_slice(vf.bytes.view_of()) catch {
             std.Malformed { .. } => {
                 issues.push(ValidateIssue { level: "error", path: rel.clone(), message: "doc file is not valid UTF-8" })
                 continue
             }
         }
+        let (has_h1, links) = inspect_markdown_doc(content)
         if content.trim().is_empty() {
             issues.push(ValidateIssue { level: "warn", path: rel.clone(), message: "doc file is empty" })
-        } else if !has_h1_heading(content) {
+        } else if !has_h1 {
             issues.push(ValidateIssue { level: "warn", path: rel.clone(), message: "doc file is missing a top-level '# ' heading" })
         }
 
         let doc_parent = std.path.parent(rel) catch { NotFound { .. } => "." }
-        let links = extract_md_links(content)
         for raw_link in links {
             if is_external_or_anchor_link(raw_link) {
                 continue
@@ -484,6 +449,36 @@ priv fn find_symlink_in_relpath(base_dir: str, rel_path: str) -> Option<str> nee
     .None
 }
 
+priv struct StackCheckResult {
+    issues: Vec<ValidateIssue>,
+    stacks_checked: u64,
+    files_checked: u64,
+    docs_checked: u64,
+}
+
+priv fn validate_stack_one(
+    resolved: zpkg.source.ResolvedSource,
+    label: str,
+    offline: bool,
+    cfg: zpkg.config.GlobalConfig,
+) -> StackCheckResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let issues: Vec<ValidateIssue> = []
+    let stacks_checked: u64 = 0
+    let files_checked: u64 = 0
+    let docs_checked: u64 = 0
+    validate_stack_resolved(
+        resolved,
+        label,
+        offline,
+        cfg,
+        mut issues,
+        mut stacks_checked,
+        mut files_checked,
+        mut docs_checked,
+    )
+    StackCheckResult { issues, stacks_checked, files_checked, docs_checked }
+}
+
 priv fn validate_catalog_dir(
     tap_dir: str,
     offline: bool,
@@ -492,7 +487,7 @@ priv fn validate_catalog_dir(
     mut stacks_checked: u64,
     mut files_checked: u64,
     mut docs_checked: u64,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let cat_path = std.path.join(tap_dir, "catalog.toml")
     match try std.sys.Fs.lstat(cat_path) {
         .Err(e) => {
@@ -528,6 +523,7 @@ priv fn validate_catalog_dir(
 
     let seen_names = Set.new<str>()
     let home_env = std.sys.Env.var("HOME")
+    let rel_targets: Vec<(zpkg.source.ResolvedSource, str)> = []
     for entry in cat.stacks {
         if seen_names.contains(entry.name) {
             issues.push(ValidateIssue {
@@ -568,16 +564,7 @@ priv fn validate_catalog_dir(
                 is_local: true,
                 trusted: false,
             }
-            validate_stack_resolved(
-                res,
-                "${cat.name}/${entry.name}",
-                offline,
-                cfg,
-                mut issues,
-                mut stacks_checked,
-                mut files_checked,
-                mut docs_checked,
-            )
+            rel_targets.push((res, "${cat.name}/${entry.name}"))
         } else {
             match try zpkg.source_parse.parse_source(entry.source, .None, .None, home_env) {
                 .Ok(_) => {}
@@ -591,6 +578,44 @@ priv fn validate_catalog_dir(
             }
         }
     }
+
+    if rel_targets.len() == 1u64 {
+        validate_stack_resolved(
+            rel_targets[0].0,
+            rel_targets[0].1,
+            offline,
+            cfg,
+            mut issues,
+            mut stacks_checked,
+            mut files_checked,
+            mut docs_checked,
+        )
+    } else if rel_targets.len() > 1u64 {
+        let env_snap = std.sys.Env.snapshot()
+        let results = Vec.with_capacity<StackCheckResult>(rel_targets.len())
+        scope {
+            let handles = std.Vec.new_linear<std.tasks.Task<StackCheckResult, std.tasks.NoError>>()
+            for idx in 0..rel_targets.len() {
+                let h = fork {
+                    provide { std.sys.Env.Fixed(env_snap.clone()) } {
+                        validate_stack_one(rel_targets[idx].0, rel_targets[idx].1, offline, cfg)
+                    }
+                }
+                std.Vec.push_linear(mut handles, move h)
+            }
+            std.Vec.drain_with(move handles) { move h =>
+                results.push(std.tasks.Task.join_ok(move h))
+            }
+        }
+        for r in results {
+            stacks_checked += r.stacks_checked
+            files_checked += r.files_checked
+            docs_checked += r.docs_checked
+            for iss in r.issues {
+                issues.push(iss.clone())
+            }
+        }
+    }
 }
 
 pub fn run_validate(
@@ -600,7 +625,7 @@ pub fn run_validate(
     force_catalog: bool,
     offline: bool,
     cfg: zpkg.config.GlobalConfig,
-) -> ValidateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+) -> ValidateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { zpkg.error.ZpkgError } {
     let issues: Vec<ValidateIssue> = []
     let stacks_checked: u64 = 0
     let files_checked: u64 = 0

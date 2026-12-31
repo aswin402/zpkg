@@ -361,3 +361,58 @@ default = "ok"
         }
     }
 }
+
+test "stack compatibility contracts enforce min_zpkg_version, requires, provides, and conflicts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_contracts_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        // 1. min_zpkg_version higher than current version must fail cleanly
+        let future_stack = tmp.join("future")?
+        write_s(std.path.join(future_stack, "stack.toml"), """
+name = "future"
+version = "0.1.0"
+min_zpkg_version = "99.0.0"
+""")?
+        write_s(std.path.join(future_stack, "template/a.txt"), "hi\n")?
+        assert (try run_new(.Some(future_stack), .Some(tmp.join("out_future")?), ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)).is_err()
+
+        // 2. Base stack providing "ts-app" and package.json
+        let base_s = tmp.join("base")?
+        write_s(std.path.join(base_s, "stack.toml"), """
+name = "base"
+version = "0.1.0"
+provides = ["ts-app", "linter:biome"]
+""")?
+        write_s(std.path.join(base_s, "template/package.json"), "{}\n")?
+
+        let proj = tmp.join("proj")?
+        let _ = run_new(.Some(base_s), .Some(proj.clone()), ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        // 3. Layer requiring missing capability fails without --force
+        let needs_db = tmp.join("needs_db")?
+        write_s(std.path.join(needs_db, "stack.toml"), """
+name = "needs-db"
+version = "0.1.0"
+kind = "layer"
+requires = ["database"]
+""")?
+        write_s(std.path.join(needs_db, "template/db_ext.ts"), "export const x = 1;\n")?
+        assert (try run_apply(needs_db, proj.clone(), ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)).is_err()
+
+        // 4. Layer conflicting with provided "linter:biome" fails without --force, succeeds with --force
+        let oxc_l = tmp.join("oxc_l")?
+        write_s(std.path.join(oxc_l, "stack.toml"), """
+name = "oxc-l"
+version = "0.1.0"
+kind = "layer"
+requires = ["ts-app", "file:package.json"]
+conflicts = ["linter:biome"]
+""")?
+        write_s(std.path.join(oxc_l, "template/oxc.json"), "{}\n")?
+        assert (try run_apply(oxc_l.clone(), proj.clone(), ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)).is_err()
+        let ok_rep = run_apply(oxc_l, proj.clone(), ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), force: true, yes: true }, cfg)?
+        assert ok_rep.stack_id == "oxc-l"
+    }
+}

@@ -514,6 +514,16 @@ priv fn dispatch_tool_inner(
             w.field_str("description", rep.manifest.description)
             w.field_str("source", rep.resolved.canonical_source)
             w.field_bool("trusted", rep.resolved.trusted)
+            w.field_str("min_zpkg_version", rep.manifest.min_zpkg_version)
+            w.field_array("provides") { mut w =>
+                for p in rep.manifest.provides { w.str(p) }
+            }
+            w.field_array("requires") { mut w =>
+                for r in rep.manifest.requires_caps { w.str(r) }
+            }
+            w.field_array("conflicts") { mut w =>
+                for c in rep.manifest.conflicts { w.str(c) }
+            }
             w.field_array("layers") { mut w =>
                 for l in rep.layers { w.str(l.id) }
             }
@@ -933,8 +943,9 @@ priv fn read_resource_text(
     }
     if uri == "zpkg://zdocs" {
         let dir = resolve_jailed_dir(.None, opts.root_dir)?
-        let brief = zpkg.zdocs.build_context_brief(dir)?
-        let idx_path = std.path.join(std.path.join(dir, brief.docs_dir), "INDEX.md")
+        let (docs_dir, _) = zpkg.zdocs.resolve_project_docs_dir(dir)?
+        zpkg.zdocs.check_no_symlink_segments(dir, docs_dir)?
+        let idx_path = std.path.join(std.path.join(dir, docs_dir), "INDEX.md")
         match try std.sys.Fs.lstat(idx_path) {
             .Ok(st) => {
                 if st.kind == std.sys.FileKind.Symlink {
@@ -954,6 +965,7 @@ priv fn read_resource_text(
                 }
             }
         }
+        let brief = zpkg.zdocs.build_context_brief(dir)?
         return .Some(("text/markdown", zpkg.zdocs.render_docs_index_markdown(brief, .None)))
     }
     .None

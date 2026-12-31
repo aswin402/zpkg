@@ -1,5 +1,41 @@
 namespace zpkg.glob
 
+priv fn is_all_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_segment_ascii(pat: [u8], text: [u8]) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p: u64 = pat.len() + 1u64
+    let star_t: u64 = 0
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == 63u8 || pat[p] == text[t]) {
+            p += 1u64
+            t += 1u64
+        } else if p < pat.len() && pat[p] == 42u8 {
+            star_p = p
+            star_t = t
+            p += 1u64
+        } else if star_p <= pat.len() {
+            p = star_p + 1u64
+            star_t += 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat[p] == 42u8 {
+        p += 1u64
+    }
+    p == pat.len()
+}
+
 priv fn to_chars(s: str) -> Vec<std.text.Char> {
     let out: Vec<std.text.Char> = []
     for c in s.chars() {
@@ -36,6 +72,14 @@ priv fn match_segment_chars(pat: [std.text.Char], text: [std.text.Char]) -> bool
 }
 
 priv fn match_segment(pat: str, text: str) -> bool {
+    if pat == "*" {
+        return true
+    }
+    let pb: [u8] = pat
+    let tb: [u8] = text
+    if is_all_ascii(pb) && is_all_ascii(tb) {
+        return match_segment_ascii(pb, tb)
+    }
     let pc = to_chars(pat)
     let tc = to_chars(text)
     match_segment_chars(pc.view_of(), tc.view_of())
@@ -69,26 +113,41 @@ priv fn match_parts_iter(pats: [str], segs: [str]) -> bool {
     p == pats.len()
 }
 
-pub fn matches_glob(pattern: str, path: str) -> bool {
+priv fn matches_glob_segs(pattern: str, segs: [str]) -> bool {
     let pat_clean = pattern.trim()
     if pat_clean.is_empty() {
         return false
     }
     let raw_pats = pat_clean.split("/")
-    let pats: Vec<str> = []
+    let pats = Vec.with_capacity<str>(raw_pats.len())
     for seg in raw_pats {
         if seg == "**" && !pats.is_empty() && pats[pats.len() - 1u64] == "**" {
             continue
         }
         pats.push(seg.clone())
     }
+    match_parts_iter(pats.view_of(), segs)
+}
+
+pub fn matches_glob(pattern: str, path: str) -> bool {
+    let pat_clean = pattern.trim()
+    if pat_clean.is_empty() {
+        return false
+    }
+    if !pat_clean.contains("*") && !pat_clean.contains("?") {
+        return pat_clean == path
+    }
     let segs = path.split("/")
-    match_parts_iter(pats.view_of(), segs.view_of())
+    matches_glob_segs(pat_clean, segs.view_of())
 }
 
 pub fn matches_any(patterns: [str], path: str) -> bool {
+    if patterns.len() == 0u64 {
+        return false
+    }
+    let segs = path.split("/")
     for pat in patterns {
-        if matches_glob(pat, path) {
+        if matches_glob_segs(pat, segs.view_of()) {
             return true
         }
     }

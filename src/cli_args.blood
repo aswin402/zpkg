@@ -1,6 +1,6 @@
 namespace zpkg.cli_args
 
-pub const ZPKG_VERSION: str = "0.4.0"
+pub const ZPKG_VERSION: str = zpkg.manifest.ZPKG_VERSION
 
 priv fn flag_attrs(long_name: str, short_name: str, help_txt: str) -> cli.Attrs {
     cli.Attrs {
@@ -65,6 +65,7 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, new_cmd, "source", cli.Kind.Maybe, pos_attrs("SOURCE", "Stack source (tap alias, local dir, or Git URL/shorthand)"))
     let _ = cli.arg(mut s, new_cmd, "target_dir", cli.Kind.Maybe, pos_attrs("TARGET_DIR", "Target directory to create"))
     let _ = cli.arg(mut s, new_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Set template variable (repeatable)"))
+    let _ = cli.arg(mut s, new_cmd, "vars_file", cli.Kind.Maybe, opt_attrs("vars-file", "", "PATH", "Load template variables from a TOML or JSON file"))
     let _ = cli.arg(mut s, new_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Git branch, tag, or commit SHA"))
     let _ = cli.arg(mut s, new_cmd, "subdir", cli.Kind.Maybe, opt_attrs("subdir", "", "PATH", "Subdirectory inside Git repository"))
     let _ = cli.arg(mut s, new_cmd, "manager", cli.Kind.Maybe, opt_attrs("manager", "", "BIN", "Override package manager binary"))
@@ -82,6 +83,7 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, apply_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
     let _ = cli.arg(mut s, apply_cmd, "id", cli.Kind.Maybe, opt_attrs("id", "", "ID", "Custom applied entry id"))
     let _ = cli.arg(mut s, apply_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Set template variable (repeatable)"))
+    let _ = cli.arg(mut s, apply_cmd, "vars_file", cli.Kind.Maybe, opt_attrs("vars-file", "", "PATH", "Load template variables from a TOML or JSON file"))
     let _ = cli.arg(mut s, apply_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Git branch, tag, or commit SHA"))
     let _ = cli.arg(mut s, apply_cmd, "subdir", cli.Kind.Maybe, opt_attrs("subdir", "", "PATH", "Subdirectory inside Git repository"))
     let _ = cli.arg(mut s, apply_cmd, "manager", cli.Kind.Maybe, opt_attrs("manager", "", "BIN", "Override package manager binary"))
@@ -113,6 +115,7 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, diff_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Target Git ref override"))
     let _ = cli.arg(mut s, diff_cmd, "prerelease", cli.Kind.Flag, flag_attrs("prerelease", "", "Include prerelease SemVer tags"))
     let _ = cli.arg(mut s, diff_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Override template variable"))
+    let _ = cli.arg(mut s, diff_cmd, "vars_file", cli.Kind.Maybe, opt_attrs("vars-file", "", "PATH", "Load template variables from a TOML or JSON file"))
     let _ = cli.arg(mut s, diff_cmd, "exit_code", cli.Kind.Flag, flag_attrs("exit-code", "", "Exit with code 2 when drift is detected"))
 
     // 6. update
@@ -122,6 +125,7 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, update_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Target Git ref override"))
     let _ = cli.arg(mut s, update_cmd, "prerelease", cli.Kind.Flag, flag_attrs("prerelease", "", "Include prerelease SemVer tags"))
     let _ = cli.arg(mut s, update_cmd, "var", cli.Kind.Many, opt_attrs("var", "v", "K=V", "Override template variable"))
+    let _ = cli.arg(mut s, update_cmd, "vars_file", cli.Kind.Maybe, opt_attrs("vars-file", "", "PATH", "Load template variables from a TOML or JSON file"))
     let _ = cli.arg(mut s, update_cmd, "conflict", cli.Kind.Maybe, opt_attrs("conflict", "", "MODE", "Conflict strategy: inline|rej|keep-local|take-upstream"))
     let _ = cli.arg(mut s, update_cmd, "force", cli.Kind.Flag, flag_attrs("force", "", "Run post_update hooks even when conflicts remain"))
     let _ = cli.arg(mut s, update_cmd, "dry_run", cli.Kind.Flag, flag_attrs("dry-run", "", "Preview 3-way update without writing"))
@@ -269,6 +273,30 @@ priv fn m_vars(m: cli.Matches, cmd: cli.CmdId) -> std.OrderedMap<str, str> fails
     out
 }
 
+priv fn m_vars_with_file(m: cli.Matches, cmd: cli.CmdId) -> std.OrderedMap<str, str> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let out = std.OrderedMap.new<str, str>()
+    if m_opt(m, cmd, "vars_file") is .Some(vf_path) {
+        let raw = std.sys.Fs.read(vf_path) catch {
+            e => fail zpkg.error.io_err("read vars file '$vf_path'", e)
+        }
+        let text = std.text.from_utf8(raw) catch {
+            std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest {
+                path: vf_path,
+                msg: "vars file is not valid UTF-8",
+            }
+        }
+        let file_vars = zpkg.manifest.parse_vars_file(text, vf_path)?
+        file_vars.for_each { k, v =>
+            out.insert(k.clone(), v.clone())
+        }
+    }
+    let cli_vars = m_vars(m, cmd)?
+    cli_vars.for_each { k, v =>
+        out.insert(k.clone(), v.clone())
+    }
+    out
+}
+
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let line = "$s\n"
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
@@ -373,7 +401,7 @@ priv fn dispatch_matched(
     offline: bool,
     home_opt: Option<str>,
     picked_source_override: Option<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { zpkg.error.ZpkgError } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { zpkg.error.ZpkgError } {
     let sub = cli.chosen(m, cli.ROOT_CMD)
 
     // doctor works read-only even when config.toml is missing or corrupt
@@ -586,7 +614,7 @@ priv fn dispatch_matched(
         let opts = zpkg.scaffold.ScaffoldOptions {
             ref_override: m_opt(m, ids.new_cmd, "ref"),
             subdir_override: m_opt(m, ids.new_cmd, "subdir"),
-            vars: m_vars(m, ids.new_cmd)?,
+            vars: m_vars_with_file(m, ids.new_cmd)?,
             manager: m_opt(m, ids.new_cmd, "manager"),
             custom_id: m_opt(m, ids.new_cmd, "id"),
             force: m_flag(m, ids.new_cmd, "force"),
@@ -619,7 +647,7 @@ priv fn dispatch_matched(
         let opts = zpkg.scaffold.ScaffoldOptions {
             ref_override: m_opt(m, ids.apply_cmd, "ref"),
             subdir_override: m_opt(m, ids.apply_cmd, "subdir"),
-            vars: m_vars(m, ids.apply_cmd)?,
+            vars: m_vars_with_file(m, ids.apply_cmd)?,
             manager: m_opt(m, ids.apply_cmd, "manager"),
             custom_id: m_opt(m, ids.apply_cmd, "id"),
             force: m_flag(m, ids.apply_cmd, "force"),
@@ -705,6 +733,16 @@ priv fn dispatch_matched(
                 w.field_str("description", rep.manifest.description)
                 w.field_str("source", rep.resolved.canonical_source)
                 w.field_bool("trusted", rep.resolved.trusted)
+                w.field_str("min_zpkg_version", rep.manifest.min_zpkg_version)
+                w.field_array("provides") { mut w =>
+                    for p in rep.manifest.provides { w.str(p) }
+                }
+                w.field_array("requires") { mut w =>
+                    for r in rep.manifest.requires_caps { w.str(r) }
+                }
+                w.field_array("conflicts") { mut w =>
+                    for c in rep.manifest.conflicts { w.str(c) }
+                }
                 w.field_array("layers") { mut w =>
                     for l in rep.layers { w.str(l.id) }
                 }
@@ -748,6 +786,18 @@ priv fn dispatch_matched(
             write_stdout_line("description: ${rep.manifest.description}")
             write_stdout_line("source:      ${rep.resolved.canonical_source}")
             write_stdout_line("trusted:     ${rep.resolved.trusted}")
+            if !rep.manifest.min_zpkg_version.is_empty() {
+                write_stdout_line("min_zpkg:    >= ${rep.manifest.min_zpkg_version}")
+            }
+            if !rep.manifest.provides.is_empty() {
+                write_stdout_line("provides:    ${std.text.join(rep.manifest.provides, ", ")}")
+            }
+            if !rep.manifest.requires_caps.is_empty() {
+                write_stdout_line("requires:    ${std.text.join(rep.manifest.requires_caps, ", ")}")
+            }
+            if !rep.manifest.conflicts.is_empty() {
+                write_stdout_line("conflicts:   ${std.text.join(rep.manifest.conflicts, ", ")}")
+            }
             if !rep.layers.is_empty() {
                 write_stdout_line("layers:")
                 for l in rep.layers { write_stdout_line("  - ${l.id} (${l.source})") }
@@ -793,7 +843,7 @@ priv fn dispatch_matched(
         let opts = zpkg.drift.UpdateOptions {
             ref_override: m_opt(m, ids.diff_cmd, "ref"),
             prerelease: m_flag(m, ids.diff_cmd, "prerelease"),
-            vars: m_vars(m, ids.diff_cmd)?,
+            vars: m_vars_with_file(m, ids.diff_cmd)?,
             offline,
             json_mode,
         }
@@ -846,7 +896,7 @@ priv fn dispatch_matched(
         let opts = zpkg.drift.UpdateOptions {
             ref_override: m_opt(m, ids.update_cmd, "ref"),
             prerelease: m_flag(m, ids.update_cmd, "prerelease"),
-            vars: m_vars(m, ids.update_cmd)?,
+            vars: m_vars_with_file(m, ids.update_cmd)?,
             conflict,
             force: m_flag(m, ids.update_cmd, "force"),
             dry_run: m_flag(m, ids.update_cmd, "dry_run"),
@@ -1094,6 +1144,7 @@ priv fn dispatch_matched(
 priv fn is_value_option(arg: str) -> bool {
     arg == "-v"
         || arg == "--var"
+        || arg == "--vars-file"
         || arg == "--home"
         || arg == "-d"
         || arg == "--dir"
@@ -1131,7 +1182,7 @@ priv fn args_has_json(args: Vec<str>) -> bool {
     false
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let raw_json = args_has_json(args)
     let (spec, ids) = build_spec()
     let matched = cli.matches(move spec, args) catch {
@@ -1170,7 +1221,7 @@ priv fn should_use_tui(yes: bool, json_mode: bool) -> bool needs { std.sys.Stdio
 
 pub fn run_cli_interactive(
     args: Vec<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let raw_json = args_has_json(args)
     let (spec, ids) = build_spec()
     let matched = cli.matches(move spec, args) catch {

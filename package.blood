@@ -1,7 +1,7 @@
 Package {
     name: "zpkg"
     entry: "zpkg.main"
-    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Tty]
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Tty, .Scheduler]
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "toml", source: .Blood }

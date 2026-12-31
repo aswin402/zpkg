@@ -472,18 +472,22 @@ pub fn save_snapshot(
     cfg: zpkg.config.GlobalConfig,
     files: std.OrderedMap<str, SnapshotFile>,
 ) -> str needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
-    // Compute deterministic length-prefixed BLAKE3 over sorted keys
-    let keys: Vec<str> = []
+    // Compute deterministic length-prefixed BLAKE3 over sorted keys & total pack size
+    let keys = Vec.with_capacity<str>(files.len())
     files.for_each { k, _ => keys.push(k.clone()) }
     keys.sort()
 
     let hasher = std.hash.Blake3.new()
+    let total_bytes: u64 = 0
     for k in keys {
         let .Some(f) = files.get_view(k) else { continue }
-        hash_len_prefixed(mut hasher, std.bytes.of_str(k).view_of())
+        let kb: [u8] = k
+        let mb: [u8] = zpkg.manifest.merge_mode_str(f.mode)
+        hash_len_prefixed(mut hasher, kb)
         hasher.update([if f.is_binary { 1u8 } else { 0u8 }, if f.executable { 1u8 } else { 0u8 }])
-        hash_len_prefixed(mut hasher, std.bytes.of_str(zpkg.manifest.merge_mode_str(f.mode)).view_of())
+        hash_len_prefixed(mut hasher, mb)
         hash_len_prefixed(mut hasher, f.bytes.view_of())
+        total_bytes += f.bytes.len()
     }
     let raw_hash = hasher.finish()
     let hex = zpkg.digest.hex_bytes(raw_hash)
@@ -501,37 +505,43 @@ pub fn save_snapshot(
     }
     let (pid, nonce) = std.sys.Fs.temp_seed(hex)
     let stage = std.path.join(snaps_dir, ".stage-$hex-$pid-$nonce")
-    let blobs = std.path.join(stage, "blobs")
     errdefer {
         let _ = try std.sys.Fs.remove_tree(stage)
     }
-    std.sys.Fs.make_dir_all(blobs) catch {
+    std.sys.Fs.make_dir_all(stage) catch {
         e => fail zpkg.error.io_err("create snapshot stage dir", e)
     }
 
+    // Pack all snapshot file payloads into ONE contiguous pack.bin (1 file write instead of N!)
+    let pack = std.bytes.Bytes.with_capacity(total_bytes)
     let w = std.json.Writer.new()
     w.object { mut w =>
+        w.field_str("pack", "pack.bin")
         w.field_array("files") { mut w =>
             for idx in 0..keys.len() {
                 let k = keys[idx]
                 let .Some(f) = files.get_view(k) else { continue }
-                let blob_name = "$idx.bin"
-                let blob_path = std.path.join(blobs, blob_name)
-                std.sys.Fs.write_atomic(blob_path, f.bytes.view_of()) catch {
-                    e => fail zpkg.error.io_err("write snapshot blob", e)
-                }
+                let offset = pack.len()
+                let flen = f.bytes.len()
+                pack.push_bytes(f.bytes.view_of())
                 w.object { mut w =>
                     w.field_str("path", k)
                     w.field_bool("is_binary", f.is_binary)
                     w.field_bool("executable", f.executable)
                     w.field_str("mode", zpkg.manifest.merge_mode_str(f.mode))
-                    w.field_str("blob", blob_name)
+                    w.field_u64("offset", offset)
+                    w.field_u64("len", flen)
                 }
             }
         }
     }
+    let pack_path = std.path.join(stage, "pack.bin")
+    std.sys.Fs.write_atomic(pack_path, pack.view_of()) catch {
+        e => fail zpkg.error.io_err("write snapshot pack", e)
+    }
     let manifest_json = w.finish()
-    std.sys.Fs.write_atomic(std.path.join(stage, "manifest.json"), std.bytes.of_str(manifest_json).view_of()) catch {
+    let mb_json: [u8] = manifest_json
+    std.sys.Fs.write_atomic(std.path.join(stage, "manifest.json"), mb_json) catch {
         e => fail zpkg.error.io_err("write snapshot manifest", e)
     }
 
@@ -551,8 +561,8 @@ priv fn is_valid_blake3_hex(hex: str) -> bool {
     if hex.len() != 64 {
         return false
     }
-    let raw = std.bytes.of_str(hex)
-    for b in raw.view_of() {
+    let raw: [u8] = hex
+    for b in raw {
         let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
         if !ok {
             return false
@@ -565,8 +575,8 @@ priv fn is_safe_blob_filename(name: str) -> bool {
     if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("..") {
         return false
     }
-    let raw = std.bytes.of_str(name)
-    for b in raw.view_of() {
+    let raw: [u8] = name
+    for b in raw {
         if b == 0u8 {
             return false
         }
@@ -574,19 +584,13 @@ priv fn is_safe_blob_filename(name: str) -> bool {
     true
 }
 
-pub fn load_snapshot(
-    cfg: zpkg.config.GlobalConfig,
-    digest: str,
-) -> Option<std.OrderedMap<str, SnapshotFile>> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+priv fn parse_snapshot_digest_hex(digest: str) -> Option<str> fails { zpkg.error.ZpkgError } {
     let trimmed = digest.trim()
     if trimmed.is_empty() {
         return .None
     }
     let hex = if trimmed.starts_with("blake3:") {
-        let raw = std.bytes.of_str(trimmed)
-        let out = std.bytes.Bytes.with_capacity(raw.len() - 7)
-        out.push_bytes(raw.view_of()[7..raw.len()])
-        std.text.from_utf8_lossy(out.view_of())
+        trimmed[7..trimmed.len()].clone()
     } else {
         trimmed
     }
@@ -596,11 +600,30 @@ pub fn load_snapshot(
             msg: "invalid snapshot digest '$digest' (expected 64 hex characters)",
         }
     }
+    .Some(hex)
+}
+
+pub fn verify_snapshot(
+    cfg: zpkg.config.GlobalConfig,
+    digest: str,
+) -> Option<u64> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let .Some(hex) = parse_snapshot_digest_hex(digest)? else {
+        return .None
+    }
     let snap_dir = std.path.join(cfg.snapshots_dir(), hex)
     let mpath = std.path.join(snap_dir, "manifest.json")
-    let exists = std.sys.Fs.exists(mpath) catch { std.sys.IoError { .. } => false }
-    if !exists {
-        return .None
+    match try std.sys.Fs.lstat(mpath) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return .None
+            }
+            fail zpkg.error.io_err("lstat snapshot manifest", e)
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: mpath }
+            }
+        }
     }
     let raw_m = std.sys.Fs.read(mpath) catch {
         e => fail zpkg.error.io_err("read snapshot manifest", e)
@@ -610,6 +633,111 @@ pub fn load_snapshot(
     }
     let root = std.json.Value.parse(text_m) catch {
         e => fail zpkg.error.ZpkgError.InvalidManifest { path: mpath, msg: "corrupt snapshot manifest JSON: $e" }
+    }
+    let pack_len_opt: Option<u64> = if root.get_view("pack") is .Some(pv) {
+        let pack_name = pv.as_str() ?? ""
+        if !is_safe_blob_filename(pack_name) {
+            fail zpkg.error.ZpkgError.PathTraversal { path: "snapshot pack '$pack_name'" }
+        }
+        let ppath = std.path.join(snap_dir, pack_name)
+        let pst = std.sys.Fs.lstat(ppath) catch {
+            e => fail zpkg.error.io_err("lstat snapshot pack '$ppath'", e)
+        }
+        if pst.kind == std.sys.FileKind.Symlink {
+            fail zpkg.error.ZpkgError.SymlinkRejected { path: ppath }
+        }
+        .Some(pst.len)
+    } else {
+        .None
+    }
+    let blobs = std.path.join(snap_dir, "blobs")
+    let count: u64 = 0
+    if root.get_view("files") is .Some(arr) {
+        match arr {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items[i]
+                    let raw_p = if item.get_view("path") is .Some(v) { v.as_str() ?? "" } else { "" }
+                    let _ = zpkg.template.validate_rel_path(raw_p)?
+                    let mode_s = if item.get_view("mode") is .Some(v) { v.as_str() ?? "replace" } else { "replace" }
+                    let _ = zpkg.manifest.parse_merge_mode(mode_s)?
+                    if pack_len_opt is .Some(pack_len) {
+                        let off = if item.get_view("offset") is .Some(v) { v.as_u64() ?? (pack_len + 1u64) } else { pack_len + 1u64 }
+                        let flen = if item.get_view("len") is .Some(v) { v.as_u64() ?? (pack_len + 1u64) } else { pack_len + 1u64 }
+                        if off > pack_len || flen > pack_len - off {
+                            fail zpkg.error.ZpkgError.InvalidManifest { path: mpath, msg: "snapshot entry '$raw_p' out of pack bounds" }
+                        }
+                    } else {
+                        let blob = if item.get_view("blob") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        if !is_safe_blob_filename(blob) {
+                            fail zpkg.error.ZpkgError.PathTraversal { path: "snapshot blob '$blob'" }
+                        }
+                        let bpath = std.path.join(blobs, blob)
+                        let bst = std.sys.Fs.lstat(bpath) catch {
+                            e => fail zpkg.error.io_err("lstat snapshot blob '$bpath'", e)
+                        }
+                        if bst.kind == std.sys.FileKind.Symlink {
+                            fail zpkg.error.ZpkgError.SymlinkRejected { path: bpath }
+                        }
+                    }
+                    count += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    .Some(count)
+}
+
+pub fn load_snapshot(
+    cfg: zpkg.config.GlobalConfig,
+    digest: str,
+) -> Option<std.OrderedMap<str, SnapshotFile>> needs { std.sys.Fs } fails { zpkg.error.ZpkgError } {
+    let .Some(hex) = parse_snapshot_digest_hex(digest)? else {
+        return .None
+    }
+    let snap_dir = std.path.join(cfg.snapshots_dir(), hex)
+    let mpath = std.path.join(snap_dir, "manifest.json")
+    match try std.sys.Fs.lstat(mpath) {
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return .None
+            }
+            fail zpkg.error.io_err("lstat snapshot manifest", e)
+        }
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                fail zpkg.error.ZpkgError.SymlinkRejected { path: mpath }
+            }
+        }
+    }
+    let raw_m = std.sys.Fs.read(mpath) catch {
+        e => fail zpkg.error.io_err("read snapshot manifest", e)
+    }
+    let text_m = std.text.from_utf8(raw_m) catch {
+        std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: mpath, msg: "corrupt snapshot manifest UTF-8" }
+    }
+    let root = std.json.Value.parse(text_m) catch {
+        e => fail zpkg.error.ZpkgError.InvalidManifest { path: mpath, msg: "corrupt snapshot manifest JSON: $e" }
+    }
+    let pack_opt: Option<Vec<u8>> = if root.get_view("pack") is .Some(pv) {
+        let pack_name = pv.as_str() ?? ""
+        if !is_safe_blob_filename(pack_name) {
+            fail zpkg.error.ZpkgError.PathTraversal { path: "snapshot pack '$pack_name'" }
+        }
+        let ppath = std.path.join(snap_dir, pack_name)
+        let pst = std.sys.Fs.lstat(ppath) catch {
+            e => fail zpkg.error.io_err("lstat snapshot pack '$ppath'", e)
+        }
+        if pst.kind == std.sys.FileKind.Symlink {
+            fail zpkg.error.ZpkgError.SymlinkRejected { path: ppath }
+        }
+        let pbytes = std.sys.Fs.read(ppath) catch {
+            e => fail zpkg.error.io_err("read snapshot pack '$ppath'", e)
+        }
+        .Some(pbytes)
+    } else {
+        .None
     }
     let files = std.OrderedMap.new<str, SnapshotFile>()
     let blobs = std.path.join(snap_dir, "blobs")
@@ -623,20 +751,32 @@ pub fn load_snapshot(
                     let is_bin = if item.get_view("is_binary") is .Some(v) { v.as_bool() ?? false } else { false }
                     let is_exec = if item.get_view("executable") is .Some(v) { v.as_bool() ?? false } else { false }
                     let mode_s = if item.get_view("mode") is .Some(v) { v.as_str() ?? "replace" } else { "replace" }
-                    let blob = if item.get_view("blob") is .Some(v) { v.as_str() ?? "" } else { "" }
-                    if !is_safe_blob_filename(blob) {
-                        fail zpkg.error.ZpkgError.PathTraversal { path: "snapshot blob '$blob'" }
-                    }
                     let mode = zpkg.manifest.parse_merge_mode(mode_s)?
-                    let bpath = std.path.join(blobs, blob)
-                    let bst = std.sys.Fs.lstat(bpath) catch {
-                        e => fail zpkg.error.io_err("lstat snapshot blob '$bpath'", e)
-                    }
-                    if bst.kind == std.sys.FileKind.Symlink {
-                        fail zpkg.error.ZpkgError.SymlinkRejected { path: bpath }
-                    }
-                    let data = std.sys.Fs.read(bpath) catch {
-                        e => fail zpkg.error.io_err("read snapshot blob '$bpath'", e)
+                    let data: Vec<u8> = if pack_opt is .Some(pack_bytes) {
+                        let plen = pack_bytes.len()
+                        let off = if item.get_view("offset") is .Some(v) { v.as_u64() ?? (plen + 1u64) } else { plen + 1u64 }
+                        let flen = if item.get_view("len") is .Some(v) { v.as_u64() ?? (plen + 1u64) } else { plen + 1u64 }
+                        if off > plen || flen > plen - off {
+                            fail zpkg.error.ZpkgError.InvalidManifest { path: mpath, msg: "snapshot entry '$raw_p' out of pack bounds" }
+                        }
+                        let chunk = std.bytes.Bytes.with_capacity(flen)
+                        chunk.push_bytes(pack_bytes.view_of()[off..off + flen])
+                        std.bytes.Bytes.into_vec(move chunk)
+                    } else {
+                        let blob = if item.get_view("blob") is .Some(v) { v.as_str() ?? "" } else { "" }
+                        if !is_safe_blob_filename(blob) {
+                            fail zpkg.error.ZpkgError.PathTraversal { path: "snapshot blob '$blob'" }
+                        }
+                        let bpath = std.path.join(blobs, blob)
+                        let bst = std.sys.Fs.lstat(bpath) catch {
+                            e => fail zpkg.error.io_err("lstat snapshot blob '$bpath'", e)
+                        }
+                        if bst.kind == std.sys.FileKind.Symlink {
+                            fail zpkg.error.ZpkgError.SymlinkRejected { path: bpath }
+                        }
+                        std.sys.Fs.read(bpath) catch {
+                            e => fail zpkg.error.io_err("read snapshot blob '$bpath'", e)
+                        }
                     }
                     files.insert(move p, SnapshotFile { bytes: move data, is_binary: is_bin, executable: is_exec, mode })
                 }

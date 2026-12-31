@@ -467,3 +467,60 @@ source = "../evil/sub"
         }
     }
 }
+
+test "conditional vars when expressions and interpolated computed defaults resolve in order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cond_vars_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+
+        let sdir = tmp.join("cond_stack")?
+        write_file_str(std.path.join(sdir, "stack.toml"), """
+name = "cond-stack"
+version = "0.1.0"
+
+[[vars]]
+name = "project_name"
+type = "string"
+default = "My Cool App"
+
+[[vars]]
+name = "module_name"
+type = "string"
+when = "false"
+default = "{{ project_name | snake }}"
+
+[[vars]]
+name = "use_db"
+type = "bool"
+default = "false"
+
+[[vars]]
+name = "db_name"
+type = "string"
+when = "use_db"
+required = true
+default = "{{ project_name | snake }}_db"
+""")?
+        write_file_str(std.path.join(sdir, "template/out.txt"), "mod={{ module_name }} db={{ db_name }}\n")?
+
+        let res = zpkg.source.resolve_source(zpkg.source_parse.parse_source(sdir.clone(), .None, .None, .None)?, cfg, false)?
+        // 1. Default use_db=false: computed module_name renders from project_name, db_name skips prompt & required
+        let comp1 = compose_stack(res.clone(), std.OrderedMap.new<str, str>(), { _, vdef =>
+            // Neither module_name (when="false") nor db_name (when="use_db" -> false) should be prompted!
+            assert vdef.name != "module_name"
+            assert vdef.name != "db_name"
+            .None
+        }, cfg, false)?
+        let f1 = std.text.from_utf8(comp1.files.get("out.txt")?.bytes)?
+        assert f1 == "mod=my_cool_app db=my_cool_app_db\n"
+
+        // 2. Override project_name + use_db=true: interpolated default updates dynamically
+        let v2 = std.OrderedMap.new<str, str>()
+        v2.insert("project_name", "Billing API")
+        v2.insert("use_db", "true")
+        let comp2 = compose_stack(res, v2, { _, _ => .None }, cfg, false)?
+        let f2 = std.text.from_utf8(comp2.files.get("out.txt")?.bytes)?
+        assert f2 == "mod=billing_api db=billing_api_db\n"
+    }
+}

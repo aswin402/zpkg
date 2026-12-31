@@ -7,7 +7,7 @@ priv fn write_e2e(path: str, content: str) needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
 }
 
-priv fn run_captured(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.Malformed } {
+priv fn run_captured(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let code = run_cli(args)
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -17,7 +17,7 @@ priv fn run_captured(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.s
 }
 
 test "cli parses global flags before or after subcommand and rejects unknown subcommand" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_flags_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -32,7 +32,7 @@ test "cli parses global flags before or after subcommand and rejects unknown sub
         // --version exits 0
         let (vc, vout, _) = run_captured(["--version"])?
         assert vc == 0u8
-        assert vout.contains("0.4.0")
+        assert vout.contains("0.5.0")
 
         // Global flags BEFORE subcommand
         let (c1, o1, _) = run_captured(["--json", "--home", home.clone(), "tap", "list"])?
@@ -58,7 +58,7 @@ test "cli parses global flags before or after subcommand and rejects unknown sub
 }
 
 test "e2e lifecycle: init-stack, tap, list, show, new, edit, upstream tag, diff --exit-code, update, apply, cache" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_e2e_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -164,7 +164,7 @@ source = "./stacks/starter"
 }
 
 test "show includes installers and update includes post_update hook commands" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_cmds_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -214,7 +214,7 @@ command = "echo updated"
 }
 
 test "cli doctor outputs human and json reports with accurate exit codes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_doc_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -244,7 +244,7 @@ test "cli doctor outputs human and json reports with accurate exit codes" {
 }
 
 test "cli serve runs MCP initialize and zpkg_doctor end-to-end over stdio" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_serve_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -279,7 +279,7 @@ test "cli serve runs MCP initialize and zpkg_doctor end-to-end over stdio" {
 }
 
 test "cli list --interactive fails cleanly when not attached to an interactive TTY" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_listi_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -293,7 +293,7 @@ test "cli list --interactive fails cleanly when not attached to an interactive T
 }
 
 test "cli init-stack, validate, new, context, and docs list/show/search/sync work end-to-end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_v03_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -343,7 +343,7 @@ test "cli init-stack, validate, new, context, and docs list/show/search/sync wor
 }
 
 test "cli serve --root enforces workspace jail and serves zpkg_context and zpkg_docs_read over stdio" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_serve_root_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -385,7 +385,7 @@ test "cli serve --root enforces workspace jail and serves zpkg_context and zpkg_
 }
 
 test "cli does not falsely enable json mode when --json is an option value or after double-dash" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_json_arg_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -416,7 +416,7 @@ default = "hi"
 }
 
 test "cli remove supports dry-run, json output, force, and unknown id errors" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_remove_")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = tmp.join("home")?
@@ -463,5 +463,63 @@ merge = "json_merge"
         let (c_miss, _, e_miss) = run_captured(["--home", home, "remove", "extra", "--dir", proj])?
         assert c_miss != 0u8
         assert e_miss.contains("extra")
+    }
+}
+
+test "cli --vars-file loads TOML and JSON answers and lets --var override them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_varsfile_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let stack = tmp.join("st")?
+        write_e2e(std.path.join(stack, "stack.toml"), """
+name = "st"
+version = "0.1.0"
+[[vars]]
+name = "app"
+default = "def"
+[[vars]]
+name = "port"
+default = "3000"
+[[vars]]
+name = "tls"
+type = "bool"
+default = "false"
+""")?
+        write_e2e(std.path.join(stack, "template/cfg.txt"), "{{ app }}:{{ port }}:{{ tls }}\n")?
+
+        let toml_vf = tmp.join("answers.toml")?
+        write_e2e(toml_vf.clone(), "app = \"from-toml\"\nport = 8080\ntls = true\n")?
+        let out1 = tmp.join("out1")?
+        let (c1, _, _) = run_captured(["--home", home.clone(), "new", stack.clone(), out1.clone(), "--vars-file", toml_vf, "-v", "port=9000", "--yes"])?
+        assert c1 == 0u8
+        assert std.sys.Fs.read_text(std.path.join(out1, "cfg.txt"))? == "from-toml:9000:true\n"
+
+        let json_vf = tmp.join("answers.json")?
+        write_e2e(json_vf.clone(), "{\"app\":\"from-json\",\"port\":4040,\"tls\":false}\n")?
+        let out2 = tmp.join("out2")?
+        let (c2, _, _) = run_captured(["--home", home.clone(), "new", stack.clone(), out2.clone(), "--vars-file", json_vf, "--yes"])?
+        assert c2 == 0u8
+        assert std.sys.Fs.read_text(std.path.join(out2, "cfg.txt"))? == "from-json:4040:false\n"
+
+        // show --json surfaces stack compatibility contracts
+        let contract_s = tmp.join("contract_st")?
+        write_e2e(std.path.join(contract_s, "stack.toml"), """
+name = "contract-st"
+version = "0.1.0"
+min_zpkg_version = "0.4.0"
+provides = ["api-base"]
+requires = ["file:package.json"]
+conflicts = ["legacy-api"]
+""")?
+        write_e2e(std.path.join(contract_s, "template/a.txt"), "ok\n")?
+        let (cs, os, _) = run_captured(["--home", home, "--json", "show", contract_s])?
+        assert cs == 0u8
+        let jshow = std.json.Value.parse(os)?
+        let .Some(mv) = jshow.get_view("min_zpkg_version") else { assert false; return }
+        assert mv.as_str() == .Some("0.4.0")
+        assert os.contains("api-base")
+        assert os.contains("file:package.json")
+        assert os.contains("legacy-api")
     }
 }

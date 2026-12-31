@@ -10,6 +10,7 @@ pub enum PickerMsg {
 
 pub struct PickerState {
     pub all_items: Vec<zpkg.tap.TapStackHit>,
+    pub search_lines: Vec<str>,
     pub filtered: Vec<zpkg.tap.TapStackHit>,
     pub query: str,
     pub selected: u64,
@@ -19,9 +20,19 @@ pub struct PickerState {
     pub cancelled: bool,
 }
 
+priv fn hit_search_line(h: zpkg.tap.TapStackHit) -> str {
+    let cats = std.text.join(h.entry.categories, " ")
+    "${h.tap_name}/${h.entry.name} ${h.entry.description} $cats"
+}
+
 pub fn PickerState.new(items: Vec<zpkg.tap.TapStackHit>) -> PickerState {
+    let search_lines = Vec.with_capacity<str>(items.len())
+    for h in items {
+        search_lines.push(hit_search_line(h))
+    }
     PickerState {
         all_items: items.clone(),
+        search_lines,
         filtered: items.clone(),
         query: "",
         selected: 0u64,
@@ -32,23 +43,14 @@ pub fn PickerState.new(items: Vec<zpkg.tap.TapStackHit>) -> PickerState {
     }
 }
 
-priv fn hit_search_line(h: zpkg.tap.TapStackHit) -> str {
-    let cats = std.text.join(h.entry.categories, " ")
-    "${h.tap_name}/${h.entry.name} ${h.entry.description} $cats"
-}
-
 pub fn PickerState.refilter(mut s: PickerState) {
     let q = s.query.trim()
     if q.is_empty() {
         s.filtered = s.all_items.clone()
     } else {
-        let lines: Vec<str> = []
-        for h in s.all_items {
-            lines.push(hit_search_line(h))
-        }
         let m = fuzzy.Matcher.new(.Smart)
-        let ranked = m.rank_lines(q, lines, s.all_items.len(), .Fuzzy)
-        let out: Vec<zpkg.tap.TapStackHit> = []
+        let ranked = m.rank_lines(q, s.search_lines.view_of(), s.all_items.len(), .Fuzzy)
+        let out = Vec.with_capacity<zpkg.tap.TapStackHit>(ranked.len())
         for r in ranked {
             if r.index < s.all_items.len() {
                 let h = s.all_items[r.index]

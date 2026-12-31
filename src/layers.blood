@@ -277,29 +277,72 @@ priv fn resolve_vars_for_stack(
         } else {
             "$scope_prefix.${vdef.name}"
         }
-        let val_opt: Option<str> = if cli_vars.get_cloned(scoped_key) is .Some(v) {
+        let when_ok = if !vdef.when_expr.is_empty() {
+            zpkg.template.eval_condition(vdef.when_expr, resolved, "${manifest.name}/stack.toml", 1)?
+        } else {
+            true
+        }
+        let rendered_default: Option<str> = if vdef.default_val is .Some(d) {
+            let db: [u8] = d
+            if zpkg.template.has_template_tags(db) {
+                .Some(zpkg.template.render_str(d, resolved, "${manifest.name}/stack.toml")?)
+            } else {
+                .Some(d.clone())
+            }
+        } else {
+            .None
+        }
+        let eff_vdef = zpkg.manifest.VarDef {
+            default_val: rendered_default.clone(),
+            ..vdef.clone()
+        }
+        let explicit_opt: Option<str> = if cli_vars.get_cloned(scoped_key) is .Some(v) {
             .Some(v)
         } else if scope_prefix.is_empty() && cli_vars.get_cloned(vdef.name) is .Some(v) {
             .Some(v)
         } else if passed_vars.get_cloned(vdef.name) is .Some(v) {
             .Some(v)
-        } else if prompt_fn(scope_prefix, vdef) is .Some(v) {
+        } else {
+            .None
+        }
+        if !when_ok {
+            let computed: Option<str> = if explicit_opt is .Some(v) {
+                .Some(v)
+            } else {
+                rendered_default
+            }
+            match computed {
+                .Some(v) => {
+                    if !v.is_empty() || eff_vdef.var_type == zpkg.manifest.VarType.Bool {
+                        let non_req = zpkg.manifest.VarDef { required: false, ..eff_vdef }
+                        validate_var_value(non_req, v)?
+                    }
+                    resolved.insert(vdef.name.clone(), move v)
+                }
+                .None => {
+                    let unset_val = if vdef.var_type == zpkg.manifest.VarType.Bool { "false" } else { "" }
+                    resolved.insert(vdef.name.clone(), unset_val)
+                }
+            }
+            continue
+        }
+        let val_opt: Option<str> = if explicit_opt is .Some(v) {
+            .Some(v)
+        } else if prompt_fn(scope_prefix, eff_vdef) is .Some(v) {
             .Some(v)
         } else if interactive {
-            prompt_var_stdio(scope_prefix, vdef)
+            prompt_var_stdio(scope_prefix, eff_vdef)
         } else {
             .None
         }
         let val_with_def: Option<str> = if val_opt is .Some(v) {
             .Some(v)
-        } else if vdef.default_val is .Some(d) {
-            .Some(d.clone())
         } else {
-            .None
+            rendered_default
         }
         match val_with_def {
             .Some(v) => {
-                validate_var_value(vdef, v)?
+                validate_var_value(eff_vdef, v)?
                 resolved.insert(vdef.name.clone(), move v)
             }
             .None => {
@@ -327,45 +370,96 @@ priv fn walk_template_rel_files(
     let entries = std.sys.Fs.list(cur_dir) catch {
         e => fail zpkg.error.io_err("list template dir '$cur_dir'", e)
     }
-    // Sort names deterministically
-    let names: Vec<str> = []
-    for e in entries {
-        names.push(e.name.clone())
+    // SystemFs already sorts DirEntry by name; check in O(N) and only sort if needed
+    let sorted = true
+    for i in 1..entries.len() {
+        if entries[i - 1u64].name > entries[i].name {
+            sorted = false
+            break
+        }
     }
-    names.sort()
-    for name in names {
+    if !sorted {
+        entries.sort_by { a, b =>
+            if a.name < b.name {
+                Ordering.Less
+            } else if a.name > b.name {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+    }
+    for e in entries {
+        let name = e.name
         let full = std.path.join(cur_dir, name)
         let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
-        let st = std.sys.Fs.stat(full) catch {
-            e => fail zpkg.error.io_err("stat template entry '$full'", e)
-        }
-        match st.kind {
+        match e.kind {
             .Symlink => fail zpkg.error.ZpkgError.SymlinkRejected { path: full },
             .Dir => walk_template_rel_files(base_dir, rel, mut out)?,
             .File => {
+                let st = std.sys.Fs.stat(full) catch {
+                    err => fail zpkg.error.io_err("stat template entry '$full'", err)
+                }
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail zpkg.error.ZpkgError.SymlinkRejected { path: full }
+                }
                 let exec = (st.mode & 73u16) != 0u16
                 out.push((rel, full, exec))
             }
-            .Other => {}
+            .Other => {
+                let st = std.sys.Fs.stat(full) catch {
+                    err => fail zpkg.error.io_err("stat template entry '$full'", err)
+                }
+                match st.kind {
+                    .Symlink => fail zpkg.error.ZpkgError.SymlinkRejected { path: full },
+                    .Dir => walk_template_rel_files(base_dir, rel, mut out)?,
+                    .File => {
+                        let exec = (st.mode & 73u16) != 0u16
+                        out.push((rel, full, exec))
+                    }
+                    .Other => {}
+                }
+            }
         }
     }
 }
 
-priv fn file_rule_for(
+priv struct EvalFileRule {
+    glob: str,
+    include_ok: bool,
+    merge: Option<zpkg.manifest.MergeMode>,
+}
+
+priv fn pre_eval_file_rules(
     rules: Vec<zpkg.manifest.FileRule>,
-    rel_path: str,
     vars: std.OrderedMap<str, str>,
     stack_name: str,
-) -> (bool, zpkg.manifest.MergeMode) fails { zpkg.error.ZpkgError } {
+) -> Vec<EvalFileRule> fails { zpkg.error.ZpkgError } {
+    let out = Vec.with_capacity<EvalFileRule>(rules.len())
+    for rule in rules {
+        let ok = if !rule.when_expr.is_empty() {
+            zpkg.template.eval_condition(rule.when_expr, vars, "$stack_name/stack.toml", 1)?
+        } else {
+            true
+        }
+        if ok && rule.merge.is_none() {
+            continue
+        }
+        out.push(EvalFileRule { glob: rule.glob.clone(), include_ok: ok, merge: rule.merge })
+    }
+    out
+}
+
+priv fn file_rule_for_eval(
+    rules: [EvalFileRule],
+    rel_path: str,
+) -> (bool, zpkg.manifest.MergeMode) {
     let include = true
     let merge = zpkg.manifest.MergeMode.Replace
     for rule in rules {
         if zpkg.glob.matches_glob(rule.glob, rel_path) {
-            if !rule.when_expr.is_empty() {
-                let ok = zpkg.template.eval_condition(rule.when_expr, vars, "$stack_name/stack.toml", 1)?
-                if !ok {
-                    include = false
-                }
+            if !rule.include_ok {
+                include = false
             }
             if rule.merge is .Some(m) {
                 merge = m
@@ -388,34 +482,35 @@ priv fn overlay_virtual_file(
         .Replace => files.insert(rel_path.clone(), move incoming),
         .SkipIfExists => {}
         .Append => {
-            let existing = files.get(rel_path) catch { NotFound { .. } => return }
+            let .Some(existing) = files.get_view(rel_path) else { return }
             if existing.is_binary || incoming.is_binary {
                 fail zpkg.error.ZpkgError.InvalidManifest {
                     path: rel_path.clone(),
                     msg: "cannot apply 'append' merge mode to binary file '$rel_path'",
                 }
             }
-            let base_s = std.text.from_utf8(existing.bytes) catch {
+            let base_s = std.text.from_utf8_slice(existing.bytes.view_of()) catch {
                 std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing file is not valid UTF-8" }
             }
-            let add_s = std.text.from_utf8(incoming.bytes) catch {
+            let add_s = std.text.from_utf8_slice(incoming.bytes.view_of()) catch {
                 std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay file is not valid UTF-8" }
             }
             let combined = append_text(base_s, add_s)
+            let exec = existing.executable || incoming.executable
             files.insert(rel_path.clone(), VirtualFile {
                 bytes: std.bytes.of_str(combined),
                 is_binary: false,
-                executable: existing.executable || incoming.executable,
+                executable: exec,
                 merge: zpkg.manifest.MergeMode.Append,
                 origin_source: incoming.origin_source,
             })
         }
         .JsonMerge => {
-            let existing = files.get(rel_path) catch { NotFound { .. } => return }
-            let base_s = std.text.from_utf8(existing.bytes) catch {
+            let .Some(existing) = files.get_view(rel_path) else { return }
+            let base_s = std.text.from_utf8_slice(existing.bytes.view_of()) catch {
                 std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "existing JSON file is not valid UTF-8" }
             }
-            let ov_s = std.text.from_utf8(incoming.bytes) catch {
+            let ov_s = std.text.from_utf8_slice(incoming.bytes.view_of()) catch {
                 std.Malformed { .. } => fail zpkg.error.ZpkgError.InvalidManifest { path: rel_path.clone(), msg: "overlay JSON file is not valid UTF-8" }
             }
             let base_v = std.json.Value.parse(base_s) catch {
@@ -427,10 +522,11 @@ priv fn overlay_virtual_file(
             let merged_v = deep_json_merge(base_v, ov_v)
             let compact = merged_v.encode()
             let pretty = std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+            let exec = existing.executable || incoming.executable
             files.insert(rel_path.clone(), VirtualFile {
                 bytes: std.bytes.of_str("$pretty\n"),
                 is_binary: false,
-                executable: existing.executable || incoming.executable,
+                executable: exec,
                 merge: zpkg.manifest.MergeMode.JsonMerge,
                 origin_source: incoming.origin_source,
             })
@@ -453,50 +549,69 @@ priv fn render_stack_template_into(
     }
     let discovered: Vec<(str, str, bool)> = []
     walk_template_rel_files(tmpl_dir, "", mut discovered)?
+    let eval_rules = pre_eval_file_rules(manifest.files, vars, manifest.name)?
+    let has_excludes = !manifest.template.exclude.is_empty()
+    let has_skips = !manifest.template.skip.is_empty()
     for item in discovered {
         let raw_rel = item.0
         let full_path = item.1
         let executable = item.2
-        if zpkg.glob.matches_any(manifest.template.exclude.view_of(), raw_rel) {
+        if has_excludes && zpkg.glob.matches_any(manifest.template.exclude.view_of(), raw_rel) {
             continue
         }
         let rendered_rel = zpkg.template.render_rel_path(raw_rel, vars)?
-        if zpkg.glob.matches_any(manifest.template.exclude.view_of(), rendered_rel) {
+        let rel_changed = rendered_rel != raw_rel
+        if has_excludes && rel_changed && zpkg.glob.matches_any(manifest.template.exclude.view_of(), rendered_rel) {
             continue
         }
-        let (include, merge) = file_rule_for(manifest.files, rendered_rel, vars, manifest.name)?
+        let (include, merge) = file_rule_for_eval(eval_rules.view_of(), rendered_rel)
         if !include {
             continue
         }
         let raw_bytes = std.sys.Fs.read(full_path) catch {
             e => fail zpkg.error.io_err("read template file '$full_path'", e)
         }
-        let is_bin = zpkg.template.is_binary_bytes(raw_bytes.view_of())
-        let skip_tpl = zpkg.glob.matches_any(manifest.template.skip.view_of(), raw_rel)
-            || zpkg.glob.matches_any(manifest.template.skip.view_of(), rendered_rel)
-            || is_bin
-        let out_bytes: Vec<u8> = if skip_tpl {
-            move raw_bytes
-        } else {
-            let text = std.text.from_utf8(raw_bytes) catch {
-                std.Malformed { .. } => {
-                    // Treat non-UTF8 bytes as binary verbatim
-                    overlay_virtual_file(mut files, rendered_rel, move VirtualFile {
-                        bytes: move raw_bytes,
-                        is_binary: true,
-                        executable,
-                        merge,
-                        origin_source: resolved.canonical_source.clone(),
-                    })?
-                    continue
-                }
-            }
-            let rendered = zpkg.template.render_str(text, vars, raw_rel)?
-            std.bytes.of_str(rendered)
+        let (has_nul, has_tags) = zpkg.template.scan_file_bytes(raw_bytes.view_of())
+        let skip_glob = has_skips && (zpkg.glob.matches_any(manifest.template.skip.view_of(), raw_rel)
+            || (rel_changed && zpkg.glob.matches_any(manifest.template.skip.view_of(), rendered_rel)))
+        if has_nul {
+            overlay_virtual_file(mut files, rendered_rel, move VirtualFile {
+                bytes: move raw_bytes,
+                is_binary: true,
+                executable,
+                merge,
+                origin_source: resolved.canonical_source.clone(),
+            })?
+            continue
         }
+        if skip_glob || !has_tags {
+            let valid_utf8 = (try std.bytes.validate_utf8(raw_bytes.view_of())).is_ok()
+            overlay_virtual_file(mut files, rendered_rel, move VirtualFile {
+                bytes: move raw_bytes,
+                is_binary: !valid_utf8,
+                executable,
+                merge,
+                origin_source: resolved.canonical_source.clone(),
+            })?
+            continue
+        }
+        let text = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+            std.Malformed { .. } => {
+                overlay_virtual_file(mut files, rendered_rel, move VirtualFile {
+                    bytes: move raw_bytes,
+                    is_binary: true,
+                    executable,
+                    merge,
+                    origin_source: resolved.canonical_source.clone(),
+                })?
+                continue
+            }
+        }
+        let rendered = zpkg.template.render_str(text, vars, raw_rel)?
+        let out_bytes = std.bytes.of_str(rendered)
         overlay_virtual_file(mut files, rendered_rel, move VirtualFile {
             bytes: move out_bytes,
-            is_binary: is_bin,
+            is_binary: false,
             executable,
             merge,
             origin_source: resolved.canonical_source.clone(),
@@ -620,6 +735,7 @@ priv fn resolve_layer_node(
     mut out_ctx: zpkg.manifest.StackContext,
 ) -> (zpkg.manifest.StackManifest, std.OrderedMap<str, str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { zpkg.error.ZpkgError } {
     let manifest = load_stack_manifest(resolved.stack_dir)?
+    zpkg.manifest.check_min_zpkg_version(manifest)?
     let node_key = if resolved.is_local {
         resolved.stack_dir.clone()
     } else {
@@ -743,8 +859,12 @@ priv fn resolve_layer_node(
             child_passed.insert(k.clone(), move rendered_v)
         }
 
-        let child_manifest_peek = load_stack_manifest(child_resolved.stack_dir)?
-        let child_alias = if !lref.alias.is_empty() { lref.alias.clone() } else { child_manifest_peek.name.clone() }
+        let child_alias = if !lref.alias.is_empty() {
+            lref.alias.clone()
+        } else {
+            let child_manifest_peek = load_stack_manifest(child_resolved.stack_dir)?
+            child_manifest_peek.name.clone()
+        }
         // Check pinned_revs by resolved layer id too if not matched earlier
         let final_child_resolved = if !is_rel && !child_resolved.is_local {
             if pinned_revs.get_cloned(child_alias) is .Some(prev) {
