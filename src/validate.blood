@@ -181,7 +181,7 @@ priv fn validate_stack_resolved(
             issues.push(ValidateIssue { level: "warn", path: rel.clone(), message: "doc file is missing a top-level '# ' heading" })
         }
 
-        let doc_parent = std.path.parent(rel) catch { NotFound { .. } => "" }
+        let doc_parent = std.path.parent(rel) catch { NotFound { .. } => "." }
         let links = extract_md_links(content)
         for raw_link in links {
             if is_external_or_anchor_link(raw_link) {
@@ -191,7 +191,7 @@ priv fn validate_stack_resolved(
             if target.is_empty() || !target.ends_with(".md") {
                 continue
             }
-            let joined = if doc_parent.is_empty() { target.clone() } else { std.path.join(doc_parent, target) }
+            let joined = if doc_parent == "." { target.clone() } else { std.path.join(doc_parent, target) }
             let norm = std.path.normalize(joined)
             if norm.starts_with("..") || norm.starts_with("/") {
                 issues.push(ValidateIssue {

@@ -7,7 +7,7 @@ priv fn write_e2e(path: str, content: str) needs { std.sys.Fs } fails { std.sys.
     std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
 }
 
-priv fn run_captured(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.Malformed } {
+priv fn run_captured(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let code = run_cli(args)
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -32,7 +32,7 @@ test "cli parses global flags before or after subcommand and rejects unknown sub
         // --version exits 0
         let (vc, vout, _) = run_captured(["--version"])?
         assert vc == 0u8
-        assert vout.contains("0.2.0")
+        assert vout.contains("0.3.0")
 
         // Global flags BEFORE subcommand
         let (c1, o1, _) = run_captured(["--json", "--home", home.clone(), "tap", "list"])?
@@ -289,5 +289,97 @@ test "cli list --interactive fails cleanly when not attached to an interactive T
         let j = std.json.Value.parse(out)?
         let .Some(okv) = j.get_view("ok") else { assert false; return }
         assert okv.as_bool() == .Some(false)
+    }
+}
+
+test "cli init-stack, validate, new, context, and docs list/show/search/sync work end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_v03_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let stack_dir = tmp.join("my-stack")?
+        let proj_dir = tmp.join("my-app")?
+
+        // 1. init-stack scaffolds Blood-style zdocs/
+        let (ci, _, _) = run_captured(["--home", home.clone(), "init-stack", "my-stack", "--dir", stack_dir.clone()])?
+        assert ci == 0u8
+
+        // 2. validate passes cleanly offline without creating config.toml in fresh home
+        let (cv, ov, _) = run_captured(["--home", home.clone(), "--offline", "--json", "validate", stack_dir.clone()])?
+        assert cv == 0u8
+        assert !std.sys.Fs.exists(std.path.join(home, "config.toml"))?
+        let jv = std.json.Value.parse(ov)?
+        let .Some(vok) = jv.get_view("ok") else { assert false; return }
+        assert vok.as_bool() == .Some(true)
+
+        // 3. new scaffolds project and auto-generates zdocs/INDEX.md
+        let (cn, _, _) = run_captured(["--home", home.clone(), "new", stack_dir, proj_dir.clone(), "--yes"])?
+        assert cn == 0u8
+        assert std.sys.Fs.exists(std.path.join(proj_dir, "zdocs/INDEX.md"))?
+
+        // 4. context returns structured brief
+        let (cc, oc, _) = run_captured(["--home", home.clone(), "--json", "context", "--dir", proj_dir.clone()])?
+        assert cc == 0u8
+        assert oc.contains("my-stack")
+        assert oc.contains("architecture")
+
+        // 5. docs list, show, search, sync
+        let (cdl, odl, _) = run_captured(["--home", home.clone(), "--json", "docs", "list", "--dir", proj_dir.clone()])?
+        assert cdl == 0u8
+        assert odl.contains("conventions")
+
+        let (cds, ods, _) = run_captured(["--home", home.clone(), "docs", "show", "conventions", "--dir", proj_dir.clone()])?
+        assert cds == 0u8
+        assert ods.contains("Write This / Not That")
+
+        let (cdf, odf, _) = run_captured(["--home", home.clone(), "--json", "docs", "search", "Pitfalls", "--dir", proj_dir.clone()])?
+        assert cdf == 0u8
+        assert odf.contains("conventions")
+
+        let (cdy, ody, _) = run_captured(["--home", home, "--json", "docs", "sync", "--dir", proj_dir])?
+        assert cdy == 0u8
+        assert ody.contains("zdocs/INDEX.md")
+    }
+}
+
+test "cli serve --root enforces workspace jail and serves zpkg_context and zpkg_docs_read over stdio" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_cli_serve_root_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.join("home")?
+        let root = tmp.join("ws")?
+        let stack = tmp.join("st")?
+        let _ = zpkg.scaffold.run_init_stack("st", zpkg.manifest.StackKind.Project, stack)?
+        let cfg = zpkg.config.load_or_init(home.clone())?
+        let _ = zpkg.scaffold.run_new(.Some(stack), .Some(root.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+
+        let reqs: Vec<str> = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zpkg_context","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"zpkg_docs_read","arguments":{"topic":"packages"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"zpkg_docs_read","arguments":{"dir":"..","topic":"packages"}}}"#,
+        ]
+        let transcript = "${std.text.join(reqs, "\n")}\n"
+
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(transcript)
+            let code = run_cli(["--home", home, "serve", "--read-only", "--root", root])
+            assert code == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines: Vec<str> = []
+            for l in out.lines() {
+                if !l.trim().is_empty() {
+                    lines.push(l.trim())
+                }
+            }
+            assert lines.len() == 4
+            assert !lines[1].contains("\"isError\":true")
+            assert lines[1].contains("st")
+            assert !lines[2].contains("\"isError\":true")
+            assert lines[2].contains("Approved Packages")
+            // Escaping --root via dir=".." must be rejected
+            assert lines[3].contains("\"isError\":true")
+        }
     }
 }

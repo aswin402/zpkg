@@ -1,6 +1,6 @@
 namespace zpkg.cli_args
 
-pub const ZPKG_VERSION: str = "0.2.0"
+pub const ZPKG_VERSION: str = "0.3.0"
 
 priv fn flag_attrs(long_name: str, short_name: str, help_txt: str) -> cli.Attrs {
     cli.Attrs {
@@ -23,7 +23,6 @@ priv fn pos_attrs(val_name: str, help_txt: str) -> cli.Attrs {
     }
 }
 
-@derive(Copy)
 priv struct CmdIds {
     new_cmd: cli.CmdId,
     apply_cmd: cli.CmdId,
@@ -42,6 +41,13 @@ priv struct CmdIds {
     cache_clean_cmd: cli.CmdId,
     doctor_cmd: cli.CmdId,
     serve_cmd: cli.CmdId,
+    docs_cmd: cli.CmdId,
+    docs_list_cmd: cli.CmdId,
+    docs_show_cmd: cli.CmdId,
+    docs_search_cmd: cli.CmdId,
+    docs_sync_cmd: cli.CmdId,
+    context_cmd: cli.CmdId,
+    validate_cmd: cli.CmdId,
 }
 
 priv fn build_spec() -> (cli.Spec, CmdIds) {
@@ -155,13 +161,42 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
     let _ = cli.arg(mut s, cache_clean_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory for active snapshot check (default: .)"))
 
     // 10. doctor
-    let doctor_cmd = cli.sub(mut s, cli.ROOT_CMD, "doctor", "Diagnose environment, taps, cache, and project zpkg.json health")
-    let _ = cli.arg(mut s, doctor_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory to check for zpkg.json (default: .)"))
+    let doctor_cmd = cli.sub(mut s, cli.ROOT_CMD, "doctor", "Diagnose environment, taps, cache, zpkg.json, and zdocs/ health")
+    let _ = cli.arg(mut s, doctor_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory to check (default: .)"))
 
     // 11. serve (MCP stdio server)
     let serve_cmd = cli.sub(mut s, cli.ROOT_CMD, "serve", "Run native MCP (Model Context Protocol) server over stdio")
     let _ = cli.arg(mut s, serve_cmd, "read_only", cli.Kind.Flag, flag_attrs("read-only", "", "Disallow mutating tool calls (dry_run still allowed)"))
-    let _ = cli.arg(mut s, serve_cmd, "trust", cli.Kind.Flag, flag_attrs("trust", "", "Allow remote hooks/installers inside mutating MCP tool calls"))
+    let _ = cli.arg(mut s, serve_cmd, "trust", cli.Kind.Flag, flag_attrs("trust", "", "Allow hooks/installers inside mutating MCP tool calls"))
+    let _ = cli.arg(mut s, serve_cmd, "root", cli.Kind.Maybe, opt_attrs("root", "", "PATH", "Restrict all project/target paths to this workspace root directory"))
+
+    // 12. docs (composable zdocs/ knowledge lookup & index sync)
+    let docs_cmd = cli.sub(mut s, cli.ROOT_CMD, "docs", "Browse, search, and sync composable zdocs/ knowledge packs")
+    let docs_list_cmd = cli.sub(mut s, docs_cmd, "list", "List zdocs/ topics with titles, summaries, and tags")
+    let _ = cli.arg(mut s, docs_list_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+    let _ = cli.arg(mut s, docs_list_cmd, "tag", cli.Kind.Maybe, opt_attrs("tag", "t", "TAG", "Filter topics by tag"))
+
+    let docs_show_cmd = cli.sub(mut s, docs_cmd, "show", "Read a single zdocs/ topic on demand")
+    let _ = cli.arg(mut s, docs_show_cmd, "topic", cli.Kind.One, pos_attrs("TOPIC", "Topic id, relative path, or unique stem"))
+    let _ = cli.arg(mut s, docs_show_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+
+    let docs_search_cmd = cli.sub(mut s, docs_cmd, "search", "Fuzzy-search zdocs/ topics and markdown content")
+    let _ = cli.arg(mut s, docs_search_cmd, "query", cli.Kind.One, pos_attrs("QUERY", "Search query"))
+    let _ = cli.arg(mut s, docs_search_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+
+    let docs_sync_cmd = cli.sub(mut s, docs_cmd, "sync", "Regenerate zdocs/INDEX.md while preserving <!-- zpkg:local --> notes")
+    let _ = cli.arg(mut s, docs_sync_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+
+    // 13. context (declarative Turn-1 project context brief)
+    let context_cmd = cli.sub(mut s, cli.ROOT_CMD, "context", "Print merged project context (paths, commands, packages, and zdocs topics)")
+    let _ = cli.arg(mut s, context_cmd, "dir", cli.Kind.Maybe, opt_attrs("dir", "d", "PATH", "Project directory (default: .)"))
+
+    // 14. validate (offline stack & tap catalog validator)
+    let validate_cmd = cli.sub(mut s, cli.ROOT_CMD, "validate", "Validate a stack or tap catalog manifest, templates, and zdocs/ links")
+    let _ = cli.arg(mut s, validate_cmd, "source", cli.Kind.One, pos_attrs("SOURCE", "Stack or tap directory/source to validate"))
+    let _ = cli.arg(mut s, validate_cmd, "ref", cli.Kind.Maybe, opt_attrs("ref", "", "REF", "Git branch, tag, or commit SHA"))
+    let _ = cli.arg(mut s, validate_cmd, "subdir", cli.Kind.Maybe, opt_attrs("subdir", "", "PATH", "Subdirectory inside Git repository"))
+    let _ = cli.arg(mut s, validate_cmd, "catalog", cli.Kind.Flag, flag_attrs("catalog", "", "Validate as a tap catalog.toml directory"))
 
     let ids = CmdIds {
         new_cmd,
@@ -181,6 +216,13 @@ priv fn build_spec() -> (cli.Spec, CmdIds) {
         cache_clean_cmd,
         doctor_cmd,
         serve_cmd,
+        docs_cmd,
+        docs_list_cmd,
+        docs_show_cmd,
+        docs_search_cmd,
+        docs_sync_cmd,
+        context_cmd,
+        validate_cmd,
     }
     (s, ids)
 }
@@ -351,8 +393,157 @@ priv fn dispatch_matched(
             trust: m_flag(m, ids.serve_cmd, "trust"),
             offline,
             home_opt: home_opt.clone(),
+            root_dir: m_opt(m, ids.serve_cmd, "root"),
         }
         return zpkg.mcp_server.serve_stdio(sopts, ZPKG_VERSION)
+    }
+
+    // context works read-only without initializing ZPKG_HOME
+    if sub == ids.context_cmd {
+        let dir = m_opt(m, ids.context_cmd, "dir") ?? "."
+        let brief = zpkg.zdocs.build_context_brief(dir)?
+        if json_mode {
+            write_stdout_line(zpkg.zdocs.encode_context_brief_json(brief))
+        } else {
+            let human = zpkg.zdocs.render_context_brief_human(brief)
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(human).view_of())
+        }
+        return 0u8
+    }
+
+    // docs works without initializing ZPKG_HOME
+    if sub == ids.docs_cmd {
+        let dsub = cli.chosen(m, ids.docs_cmd)
+        if dsub == ids.docs_list_cmd {
+            let dir = m_opt(m, ids.docs_list_cmd, "dir") ?? "."
+            let tag_f = m_opt(m, ids.docs_list_cmd, "tag")
+            let (ddir, topics) = zpkg.zdocs.list_docs(dir, tag_f)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_str("docs_dir", ddir)
+                    w.field_array("topics") { mut w =>
+                        for t in topics {
+                            zpkg.zdocs.encode_doc_topic_json(mut w, t)
+                        }
+                    }
+                }
+                write_stdout_line(w.finish())
+            } else if topics.is_empty() {
+                write_stdout_line("No docs topics found in '$ddir/'.")
+            } else {
+                for t in topics {
+                    let tags_s = if t.tags.is_empty() { "" } else { " [${std.text.join(t.tags, ", ")}]" }
+                    let sum_s = if t.summary.is_empty() { "" } else { " — ${t.summary}" }
+                    write_stdout_line("${t.id} (${t.title})$tags_s$sum_s")
+                }
+            }
+            return 0u8
+        }
+        if dsub == ids.docs_show_cmd {
+            let dir = m_opt(m, ids.docs_show_cmd, "dir") ?? "."
+            let topic_q = m_opt(m, ids.docs_show_cmd, "topic") ?? ""
+            let (topic, content) = zpkg.zdocs.read_doc(dir, topic_q)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.key("topic")
+                    zpkg.zdocs.encode_doc_topic_json(mut w, topic)
+                    w.field_str("content", content)
+                }
+                write_stdout_line(w.finish())
+            } else {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(content).view_of())
+                if !content.ends_with("\n") {
+                    write_stdout_line("")
+                }
+            }
+            return 0u8
+        }
+        if dsub == ids.docs_search_cmd {
+            let dir = m_opt(m, ids.docs_search_cmd, "dir") ?? "."
+            let query = m_opt(m, ids.docs_search_cmd, "query") ?? ""
+            let (ddir, hits) = zpkg.zdocs.search_docs(dir, query)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_str("docs_dir", ddir)
+                    w.field_str("query", query)
+                    w.field_array("hits") { mut w =>
+                        for h in hits {
+                            w.object { mut w =>
+                                w.key("topic")
+                                zpkg.zdocs.encode_doc_topic_json(mut w, h.topic)
+                                w.field_i64("score", h.score)
+                                w.field_array("matches") { mut w =>
+                                    for hm in h.matches {
+                                        w.object { mut w =>
+                                            w.field_u64("line", hm.line)
+                                            w.field_str("text", hm.text)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                write_stdout_line(w.finish())
+            } else if hits.is_empty() {
+                write_stdout_line("No matches for '$query' in '$ddir/'.")
+            } else {
+                for h in hits {
+                    write_stdout_line("${h.topic.id} (${h.topic.title})")
+                    for hm in h.matches {
+                        write_stdout_line("  L${hm.line}: ${hm.text}")
+                    }
+                }
+            }
+            return 0u8
+        }
+        if dsub == ids.docs_sync_cmd {
+            let dir = m_opt(m, ids.docs_sync_cmd, "dir") ?? "."
+            let index_rel = zpkg.zdocs.sync_docs_index(dir)?
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_bool("ok", true)
+                    w.field_str("index_path", index_rel)
+                }
+                write_stdout_line(w.finish())
+            } else {
+                write_stdout_line("Synced $index_rel")
+            }
+            return 0u8
+        }
+        fail zpkg.error.ZpkgError.InvalidSource { msg: "missing docs subcommand (expected list, show, search, or sync)" }
+    }
+
+    // validate runs read-only without creating config.toml
+    if sub == ids.validate_cmd {
+        let src = m_opt(m, ids.validate_cmd, "source") ?? ""
+        let home_dir = zpkg.config.resolve_home(home_opt)?
+        let ro_cfg = zpkg.config.load_readonly(home_dir)?
+        let rep = zpkg.validate.run_validate(
+            src,
+            m_opt(m, ids.validate_cmd, "ref"),
+            m_opt(m, ids.validate_cmd, "subdir"),
+            m_flag(m, ids.validate_cmd, "catalog"),
+            offline,
+            ro_cfg,
+        )?
+        if json_mode {
+            write_stdout_line(zpkg.validate.encode_validate_report_json(rep))
+        } else {
+            let status = if rep.ok { "ok" } else { "failed" }
+            write_stdout_line("validate [$status] ${rep.target_kind} '${rep.target_path}' (${rep.stacks_checked} stack(s), ${rep.files_checked} file(s), ${rep.docs_checked} doc(s))")
+            for iss in rep.issues {
+                write_stdout_line("  [${iss.level}] ${iss.path}: ${iss.message}")
+            }
+        }
+        return if rep.ok { 0u8 } else { 1u8 }
     }
 
     // init-stack does not require ~/.zpkg home initialization
