@@ -180,3 +180,108 @@ notes = ["Stay offline-testable"]
         assert human.contains("conventions")
     }
 }
+
+test "zdocs sync is idempotent, preserves zpkg:local once, respects root auto_index=false, layer docs_dir, and rejects symlinked zdocs dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_zdocs_idem_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Idempotence & no exponential doubling on repeated sync + zpkg update
+        let stack = tmp.join("stack_a")?
+        wzd(std.path.join(stack, "stack.toml"), """
+name = "stack_a"
+version = "0.1.0"
+[context]
+summary = "Summary V1"
+commands = { test = "echo v1" }
+""")?
+        wzd(std.path.join(stack, "template/zdocs/guide.md"), "# Guide\n\nV1 body.\n")?
+
+        let cfg = zpkg.config.load_or_init(tmp.join("home")?)?
+        let proj = tmp.join("proj_idem")?
+        let _ = zpkg.scaffold.run_new(.Some(stack.clone()), .Some(proj.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let idx_path = std.path.join(proj, "zdocs/INDEX.md")
+        let first = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        let with_notes = "${first}Custom team rule 42.\n"
+        wzd(idx_path.clone(), with_notes)?
+
+        let _ = sync_docs_index(proj)?
+        let after1 = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        let _ = sync_docs_index(proj)?
+        let after2 = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        assert after1 == after2
+        assert after1.contains("Custom team rule 42.")
+        // Heading must appear exactly once (no doubling)
+        let heading_count: u64 = 0
+        for line in after1.lines() {
+            if line.contains("Project Knowledge Index") {
+                heading_count += 1u64
+            }
+        }
+        assert heading_count == 1u64
+
+        // Update stack summary to V2 -> V1 must disappear and team notes stay once
+        wzd(std.path.join(stack, "stack.toml"), """
+name = "stack_a"
+version = "0.2.0"
+[context]
+summary = "Summary V2"
+commands = { test = "echo v2" }
+""")?
+        let _ = zpkg.drift.run_update(proj.clone(), .None, zpkg.drift.UpdateOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let after_upd = std.text.from_utf8(std.sys.Fs.read(idx_path)?)?
+        assert after_upd.contains("Summary V2")
+        assert !after_upd.contains("Summary V1")
+        assert after_upd.contains("Custom team rule 42.")
+
+        // 2. Root auto_index=false must NOT be overwritten when applying a layer without [docs]
+        let manual_stack = tmp.join("manual_stack")?
+        wzd(std.path.join(manual_stack, "stack.toml"), """
+name = "manual_stack"
+version = "0.1.0"
+[docs]
+dir = "zdocs"
+auto_index = false
+""")?
+        wzd(std.path.join(manual_stack, "template/zdocs/INDEX.md"), "# Handcrafted Index\n")?
+        let plain_brick = tmp.join("plain_brick")?
+        wzd(std.path.join(plain_brick, "stack.toml"), "name = \"plain_brick\"\nversion = \"0.1.0\"\nkind = \"layer\"\n")?
+        wzd(std.path.join(plain_brick, "template/extra.txt"), "hi\n")?
+
+        let proj_man = tmp.join("proj_manual")?
+        let _ = zpkg.scaffold.run_new(.Some(manual_stack), .Some(proj_man.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = zpkg.scaffold.run_apply(plain_brick, proj_man.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let hand_idx = std.text.from_utf8(std.sys.Fs.read(std.path.join(proj_man, "zdocs/INDEX.md"))?)?
+        assert hand_idx == "# Handcrafted Index\n"
+
+        // 3. Entry 0 omitting [docs] + entry 1 explicitly setting [docs].dir = "docs" resolves "docs"
+        let base_nodocs = tmp.join("base_nodocs")?
+        wzd(std.path.join(base_nodocs, "stack.toml"), "name = \"base_nodocs\"\nversion = \"0.1.0\"\n")?
+        wzd(std.path.join(base_nodocs, "template/README.md"), "# Base\n")?
+        let custom_docs_brick = tmp.join("custom_docs_brick")?
+        wzd(std.path.join(custom_docs_brick, "stack.toml"), """
+name = "custom_docs_brick"
+version = "0.1.0"
+kind = "layer"
+[docs]
+dir = "docs"
+auto_index = true
+""")?
+        wzd(std.path.join(custom_docs_brick, "template/docs/api.md"), "# API\n\nEndpoints.\n")?
+        let proj_cd = tmp.join("proj_custom_docs")?
+        let _ = zpkg.scaffold.run_new(.Some(base_nodocs), .Some(proj_cd.clone()), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let _ = zpkg.scaffold.run_apply(custom_docs_brick, proj_cd.clone(), zpkg.scaffold.ScaffoldOptions { vars: std.OrderedMap.new<str, str>(), yes: true }, cfg)?
+        let (eff_ddir, eff_topics) = list_docs(proj_cd, .None)?
+        assert eff_ddir == "docs"
+        assert eff_topics.len() == 1
+        assert std.sys.Fs.exists(std.path.join(proj_cd, "docs/INDEX.md"))?
+
+        // 4. Symlinked zdocs/ directory itself must be rejected
+        let proj_sym = tmp.join("proj_sym")?
+        let ext_docs = tmp.join("ext_docs")?
+        wzd(std.path.join(ext_docs, "secret.md"), "# Secret\n")?
+        std.sys.Fs.make_dir_all(proj_sym)?
+        std.sys.Fs.symlink(ext_docs, std.path.join(proj_sym, "zdocs"))?
+        assert (try list_docs(proj_sym, .None)).is_err()
+    }
+}

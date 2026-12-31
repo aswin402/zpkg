@@ -969,19 +969,9 @@ pub fn run_update(
                 project_name: lock.project_name.clone(),
                 applied: updated_applied.clone(),
             }
+            let (eff_docs_dir, eff_auto_index) = zpkg.zdocs.resolve_lock_docs_settings(step_lock)
             let step_encoded = zpkg.manifest.encode_project_lock(step_lock)
             zpkg.scaffold.write_file_bytes(lock_path, std.bytes.of_str(step_encoded).view_of(), false)?
-            let eff_docs_dir = if !updated_applied.is_empty() && !updated_applied[0].docs_dir.is_empty() {
-                updated_applied[0].docs_dir.clone()
-            } else {
-                "zdocs"
-            }
-            let eff_auto_index = false
-            for ae in updated_applied {
-                if ae.docs_auto_index {
-                    eff_auto_index = true
-                }
-            }
             zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?
         }
 

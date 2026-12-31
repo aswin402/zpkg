@@ -53,16 +53,16 @@ pub fn resolve_jailed_dir(
     if root_trim.is_empty() {
         fail zpkg.error.ZpkgError.InvalidSource { msg: "--root workspace path cannot be empty" }
     }
-    match try std.sys.Fs.stat(root_trim) {
+    let canon_root = std.path.resolve(root_trim) catch {
+        e => fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid --root workspace '$root_trim': $e" }
+    }
+    match try std.sys.Fs.stat(canon_root) {
         .Err(e) => fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid --root workspace '$root_trim': $e" },
         .Ok(st) => {
             if st.kind != std.sys.FileKind.Dir {
                 fail zpkg.error.ZpkgError.InvalidSource { msg: "--root workspace '$root_trim' is not a directory" }
             }
         }
-    }
-    let canon_root = std.path.resolve(root_trim) catch {
-        e => fail zpkg.error.ZpkgError.InvalidSource { msg: "cannot canonicalize --root '$root_trim': $e" }
     }
     let flavor = std.path.host_flavor()
     let raw = (raw_opt ?? ".").trim()
@@ -695,6 +695,9 @@ priv fn dispatch_tool_inner(
                     pman.name.clone()
                 }
                 let safe_name = zpkg.source_parse.validate_contained_relpath(default_name, false, "default target_dir")?
+                if safe_name.is_empty() {
+                    fail zpkg.error.ZpkgError.InvalidSource { msg: "invalid default target directory name '$default_name'" }
+                }
                 .Some(resolve_jailed_dir(.Some(safe_name), opts.root_dir)?)
             }
         } else {

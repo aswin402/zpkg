@@ -368,3 +368,23 @@ test "project_lock round-trips applied entry context, docs_dir, docs_topics and 
     let bad_files = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "", "answers": {}, "layers": [], "files": {"../../etc/passwd": {"hash": "blake3:aa", "mode": "replace"}}}]}"#
     assert (try parse_project_lock(bad_files, "zpkg.json")).is_err()
 }
+
+test "rejects dot and collapsing parent relpaths in docs.dir, docs.topics, and zpkg.json files" {
+    let dot_dir = "name = \"x\"\nversion = \"0.1.0\"\n[docs]\ndir = \".\"\n"
+    assert (try parse_stack_toml(dot_dir, "stack.toml")).is_err()
+
+    let collapse_dir = "name = \"x\"\nversion = \"0.1.0\"\n[docs]\ndir = \"a/..\"\n"
+    assert (try parse_stack_toml(collapse_dir, "stack.toml")).is_err()
+
+    let dot_topic = "name = \"x\"\nversion = \"0.1.0\"\n[[docs.topics]]\npath = \".\"\n"
+    assert (try parse_stack_toml(dot_topic, "stack.toml")).is_err()
+
+    let collapse_topic = "name = \"x\"\nversion = \"0.1.0\"\n[[docs.topics]]\npath = \"a/..\"\n"
+    assert (try parse_stack_toml(collapse_topic, "stack.toml")).is_err()
+
+    let dot_file = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "", "answers": {}, "layers": [], "files": {".": {"hash": "blake3:aa", "mode": "replace"}}}]}"#
+    assert (try parse_project_lock(dot_file, "zpkg.json")).is_err()
+
+    let dot_docs_dir = r#"{"schema_version": 1, "project": {"name": "x"}, "applied": [{"id": "a", "kind": "project", "source": "./a", "subdir": "", "stack_version": "0.1.0", "base_snapshot": "", "answers": {}, "layers": [], "files": {}, "docs_dir": "."}]}"#
+    assert (try parse_project_lock(dot_docs_dir, "zpkg.json")).is_err()
+}

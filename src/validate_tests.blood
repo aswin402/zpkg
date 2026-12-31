@@ -89,3 +89,33 @@ source = "./stacks/a"
         assert r3.target_kind == "catalog"
     }
 }
+
+test "validate catalog rejects symlinked stack directory inside tap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_val_symcat_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = zpkg.config.load_readonly(tmp.join("home")?)?
+
+        let ext_stack = tmp.join("external_stack")?
+        let _ = zpkg.scaffold.run_init_stack("ext", zpkg.manifest.StackKind.Project, ext_stack)?
+
+        let tap = tmp.join("sym_tap")?
+        std.sys.Fs.make_dir_all(std.path.join(tap, "stacks"))?
+        std.sys.Fs.symlink(ext_stack, std.path.join(tap, "stacks/evil"))?
+        wval(std.path.join(tap, "catalog.toml"), """
+name = "sym-tap"
+[[stacks]]
+name = "evil"
+source = "./stacks/evil"
+""")?
+        let rep = run_validate(tap, .None, .None, true, true, cfg)?
+        assert !rep.ok
+        let saw_sym = false
+        for iss in rep.issues {
+            if iss.message.contains("symlink") {
+                saw_sym = true
+            }
+        }
+        assert saw_sym
+    }
+}

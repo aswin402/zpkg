@@ -461,7 +461,19 @@ priv fn check_project_lock(cfg: zpkg.config.GlobalConfig, project_dir: str) -> C
 }
 
 priv fn check_zdocs(dir: str) -> CheckItem needs { std.sys.Fs } {
-    match try std.sys.Fs.stat(dir) {
+    let resolved_dir = match try std.path.resolve(dir) {
+        .Ok(p) => p,
+        .Err(_) => {
+            return CheckItem {
+                id: "zdocs",
+                name: "Project zdocs/",
+                status: CheckStatus.Ok,
+                detail: "skipped (project directory '$dir' unavailable)",
+                fix_hint: "",
+            }
+        }
+    }
+    match try std.sys.Fs.stat(resolved_dir) {
         .Err(_) => {
             return CheckItem {
                 id: "zdocs",

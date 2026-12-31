@@ -395,3 +395,50 @@ test "mcp --root workspace jail allows paths inside root and blocks parent trave
         assert bad_code == 1u8
     }
 }
+
+test "mcp --root accepts symlinked root, blocks sibling-prefix and dangling-symlink escapes, and rejects dot default target_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zpkg_mcp_root_edge_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let home = tmp.join("home")?
+        let real_ws = tmp.join("ws")?
+        let sibling_ws = tmp.join("ws_evil")?
+        std.sys.Fs.make_dir_all(real_ws)?
+        std.sys.Fs.make_dir_all(sibling_ws)?
+        let sym_ws = tmp.join("ws_link")?
+        std.sys.Fs.symlink(real_ws, sym_ws)?
+        // Dangling symlink inside workspace
+        std.sys.Fs.symlink(tmp.join("nonexistent_outside")?, std.path.join(real_ws, "dangling"))?
+
+        let dot_stack = tmp.join("dot_stack")?
+        wmcp(std.path.join(dot_stack, "stack.toml"), "name = \".\"\nversion = \"0.1.0\"\n")?
+        wmcp(std.path.join(dot_stack, "template/a.txt"), "a\n")?
+
+        let ok_stack = tmp.join("ok_stack")?
+        wmcp(std.path.join(ok_stack, "stack.toml"), "name = \"ok\"\nversion = \"0.1.0\"\n")?
+        wmcp(std.path.join(ok_stack, "template/a.txt"), "a\n")?
+
+        let reqs = init_reqs()
+        // 1. Valid symlinked --root works cleanly
+        reqs.push(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zpkg_context","arguments":{}}}"#)
+        // 2. Sibling-prefix escape rejected
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$ok_stack\",\"target_dir\":\"$sibling_ws/pwn\"}}}")
+        // 3. Dangling symlink inside root rejected
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$ok_stack\",\"target_dir\":\"dangling/app\"}}}")
+        // 4. Omitted target_dir with stack name="." must be rejected (not clobber root)
+        reqs.push("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"zpkg_new\",\"arguments\":{\"source\":\"$dot_stack\"}}}")
+
+        let (code, resps) = run_mcp_session(
+            ServeOptions { read_only: false, trust: false, home_opt: .Some(home), root_dir: .Some(sym_ws) },
+            reqs,
+        )?
+        assert code == 0u8
+        assert resps.len() == 5
+        assert !resps[1].encode().contains("\"isError\":true")
+        assert resps[2].encode().contains("\"isError\":true")
+        assert resps[3].encode().contains("\"isError\":true")
+        assert resps[4].encode().contains("\"isError\":true")
+        assert !std.sys.Fs.exists(std.path.join(real_ws, "a.txt"))?
+    }
+}

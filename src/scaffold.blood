@@ -883,17 +883,7 @@ pub fn run_apply(
         context: composed.context.clone(),
         docs_topics: composed.docs_topics.clone(),
     })
-    let eff_docs_dir = if !lock.applied.is_empty() && !lock.applied[0].docs_dir.is_empty() {
-        lock.applied[0].docs_dir.clone()
-    } else {
-        composed.docs_dir.clone()
-    }
-    let eff_auto_index = false
-    for ae in lock.applied {
-        if ae.docs_auto_index {
-            eff_auto_index = true
-        }
-    }
+    let (eff_docs_dir, eff_auto_index) = zpkg.zdocs.resolve_lock_docs_settings(lock)
     let lock_json = zpkg.manifest.encode_project_lock(lock)
     write_file_bytes(lock_path, std.bytes.of_str(lock_json).view_of(), false)?
     zpkg.zdocs.maybe_sync_docs_after_write(project_dir, eff_docs_dir, eff_auto_index)?

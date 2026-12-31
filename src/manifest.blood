@@ -431,6 +431,14 @@ priv fn get_opt_bool_strict(v: toml.Value, key: str, path: str) -> Option<bool> 
     }
 }
 
+priv fn validate_nonempty_relpath(raw: str, label: str) -> str fails { zpkg.error.ZpkgError } {
+    let clean = zpkg.source_parse.validate_contained_relpath(raw, false, label)?
+    if clean.is_empty() {
+        fail zpkg.error.ZpkgError.PathTraversal { path: raw.clone() }
+    }
+    clean
+}
+
 pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpkg.error.ZpkgError } {
     let doc = toml.parse(text) catch {
         e => fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "$e" }
@@ -613,7 +621,7 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
                     if d.is_empty() {
                         fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[docs].dir cannot be empty" }
                     }
-                    docs_dir = zpkg.source_parse.validate_contained_relpath(d, false, "$path_label [docs].dir")?
+                    docs_dir = validate_nonempty_relpath(d, "$path_label [docs].dir")?
                 }
                 if get_opt_bool_strict(dval, "auto_index", path_label)? is .Some(ai) {
                     docs_auto_index = ai
@@ -626,7 +634,7 @@ pub fn parse_stack_toml(text: str, path_label: str) -> StackManifest fails { zpk
                                 if raw_p.is_empty() {
                                     fail zpkg.error.ZpkgError.InvalidManifest { path: path_label.clone(), msg: "[[docs.topics]] entry missing 'path'" }
                                 }
-                                let clean_p = zpkg.source_parse.validate_contained_relpath(raw_p, false, "$path_label [[docs.topics]].path")?
+                                let clean_p = validate_nonempty_relpath(raw_p, "$path_label [[docs.topics]].path")?
                                 let title = (get_opt_str_strict(item, "title", path_label)? ?? "").trim()
                                 let summary = (get_opt_str_strict(item, "summary", path_label)? ?? "").trim()
                                 let tags = read_str_list(item, "tags", path_label)?
@@ -847,7 +855,7 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                         match fv {
                             .Object { keys: fkeys, values: fvals } => {
                                 for fi in 0..fkeys.len() {
-                                    let safe_fkey = zpkg.source_parse.validate_contained_relpath(fkeys[fi], false, "$path_label applied[$i].files")?
+                                    let safe_fkey = validate_nonempty_relpath(fkeys[fi], "$path_label applied[$i].files")?
                                     let fobj = fvals[fi]
                                     let hash = json_get_str(fobj, "hash")
                                     let mode_s = json_get_str(fobj, "mode")
@@ -868,7 +876,7 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                     let docs_dir = if raw_docs_dir.is_empty() {
                         "zdocs"
                     } else {
-                        zpkg.source_parse.validate_contained_relpath(raw_docs_dir, false, "$path_label applied[$i].docs_dir")?
+                        validate_nonempty_relpath(raw_docs_dir, "$path_label applied[$i].docs_dir")?
                     }
                     let docs_auto_index = if item.get_view("docs_auto_index") is .Some(dv) {
                         dv.as_bool() ?? true
@@ -888,7 +896,7 @@ pub fn parse_project_lock(text: str, path_label: str) -> ProjectLock fails { zpk
                                     let t = titems[ti]
                                     let raw_tp = json_get_str(t, "path")
                                     if !raw_tp.is_empty() {
-                                        let safe_tp = zpkg.source_parse.validate_contained_relpath(raw_tp, false, "$path_label applied[$i].docs_topics[$ti].path")?
+                                        let safe_tp = validate_nonempty_relpath(raw_tp, "$path_label applied[$i].docs_topics[$ti].path")?
                                         let tags = if t.get_view("tags") is .Some(tg) { json_read_str_vec(tg) } else { [] }
                                         docs_topics.push(DocTopicDef {
                                             path: safe_tp,

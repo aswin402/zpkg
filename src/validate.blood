@@ -213,6 +213,26 @@ priv fn validate_stack_resolved(
     }
 }
 
+priv fn find_symlink_in_relpath(base_dir: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let parts = rel_path.split("/")
+    let cur = base_dir.clone()
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        cur = std.path.join(cur, part)
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Some(cur)
+                }
+            }
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
 priv fn validate_catalog_dir(
     tap_dir: str,
     offline: bool,
@@ -276,6 +296,14 @@ priv fn validate_catalog_dir(
                     issues.push(ValidateIssue { level: "error", path: cat_path.clone(), message: e.message() })
                     continue
                 }
+            }
+            if find_symlink_in_relpath(tap_dir, safe_rel) is .Some(sym_path) {
+                issues.push(ValidateIssue {
+                    level: "error",
+                    path: sym_path.clone(),
+                    message: "catalog stack '${entry.name}' traverses a symlink at '$sym_path' (rejected for safety)",
+                })
+                continue
             }
             let stack_dir = std.path.normalize(std.path.join(tap_dir, safe_rel))
             let res = zpkg.source.ResolvedSource {

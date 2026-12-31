@@ -563,6 +563,9 @@ priv fn render_doc_topics(
     for t in topics {
         let raw_p = zpkg.template.render_rel_path(t.path, vars)?
         let safe_p = zpkg.source_parse.validate_contained_relpath(raw_p, false, "$origin_label [[docs.topics]].path")?
+        if safe_p.is_empty() {
+            fail zpkg.error.ZpkgError.PathTraversal { path: raw_p }
+        }
         let title = if t.title.is_empty() {
             ""
         } else {
