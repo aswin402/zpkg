@@ -59,7 +59,7 @@ jobs:
 
       - name: Cache Blood toolchain
         id: cache-blood
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/blood
           key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.target }}
