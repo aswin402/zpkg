@@ -1,0 +1,26 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected behavior in zpkg
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Commands, stack.toml/catalog.toml snippet, or zpkg.json needed to reproduce.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `zpkg --version` and `zpkg doctor --json` (redact any private paths).
+    validations:
+      required: true

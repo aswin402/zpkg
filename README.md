@@ -11,7 +11,7 @@
 <br /><br />
 
 [![Release][release-shield]][release-url]
-[![Blood][blood-shield]][quickstart-url]
+[![CI][ci-shield]][ci-url]
 [![Tests][tests-shield]][changelog-url]
 [![Stars][stars-shield]][stars-url]
 [![License][license-shield]][license-url]
@@ -65,35 +65,42 @@
 
 ### Human Quick Start (30 Seconds)
 
-Prerequisites: **Blood `v0.0.24`** (`blood` on `PATH`), **Clang 16+**, and **`git`**.
+Install the prebuilt single native binary (Linux `x86_64` / `arm64`, macOS `arm64` — **SHA-256 verified**, zero runtime dependencies beyond `git` and `sh`):
 
 ```sh
-git clone https://github.com/aswin402/zpkg.git
-cd zpkg
-blood build zpkg.main -o ./zpkg
-
-# Verify environment health, create & validate a stack (with Blood-style zdocs/), and scaffold a project
-./zpkg doctor
-./zpkg init-stack starter
-./zpkg validate ./starter
-./zpkg new ./starter ./demo-app --yes
-
-# Read the merged Turn-1 context brief and look up zdocs/ topics on demand
-./zpkg context --dir ./demo-app
-./zpkg docs show conventions --dir ./demo-app
+curl -fsSL https://raw.githubusercontent.com/aswin402/zpkg/main/install.sh | sh
 ```
 
-Now edit a file in `./demo-app`, edit `./starter/template/README.md`, and watch 3-way drift work live:
+Verify your environment, optionally register the curated Rust-powered tap (or create your own stack), and scaffold a project:
 
 ```sh
-./zpkg diff --dir ./demo-app --exit-code
-./zpkg update --dir ./demo-app --yes
+# 1. Verify environment health
+zpkg doctor
+
+# 2. Option A: Register the optional curated tap (or any tap repo of your own)
+zpkg tap add official gh:aswin402/zpkg-stacks
+zpkg list -i
+zpkg new official/react-vite ./demo-app
+
+# 2. Option B: Author and validate your own local stack with Blood-style zdocs/
+zpkg init-stack starter
+zpkg validate ./starter
+zpkg new ./starter ./demo-app --yes
+
+# 3. Read the merged Turn-1 context brief and look up zdocs/ topics on demand
+zpkg context --dir ./demo-app
+zpkg docs show conventions --dir ./demo-app
+```
+
+Now edit a file in `./demo-app`, update the upstream stack, and watch 3-way drift work live:
+
+```sh
+zpkg diff --dir ./demo-app --exit-code
+zpkg update --dir ./demo-app --yes
 ```
 
 > [!TIP]
-> Want ready-to-use, Rust-tooling-powered stacks and composable layers right away? Register the optional curated tap (or any tap repo of your own right alongside it):
-> `./zpkg tap add official gh:aswin402/zpkg-stacks && ./zpkg list -i`
-> Nothing is hardcoded in `zpkg` — remove, fork, or mix your own private/team taps freely.
+> Pin a specific release or custom directory with `ZPKG_VERSION=v0.3.1 ZPKG_INSTALL_DIR=~/.local/bin curl -fsSL https://raw.githubusercontent.com/aswin402/zpkg/main/install.sh | sh`. Nothing is hardcoded in `zpkg` — remove, fork, or mix your own private/team taps freely.
 
 ### For AI Coding Agents & LLMs
 
@@ -146,7 +153,7 @@ flowchart LR
 | :--- | :---: | :--- |
 | CLI, MCP & TUI Surfaces | `src/cli_args.blood`, `src/mcp_server.blood`, `src/tui_picker.blood` | Typed CLI spec (14 commands), `pkg/mcp.stdio` server (`Stdio.Null` isolation, `--root` symlink-aware jail), `pkg/tui` picker with `text_untrusted` |
 | `zdocs/` & Project Context | `src/zdocs.blood` | Auto-maintained `zdocs/INDEX.md` preserving `<!-- zpkg:local -->`, fuzzy topic search (`pkg/fuzzy`), folded multi-entry `[context]` brief |
-| Validation & Diagnostics | `src/validate.blood`, `src/doctor.blood` | Offline stack/catalog dry-composition & `zdocs/` link validator, bounded 5s tool probes (`git`/`sh`/`blood`), read-only home/tap/lock/`zdocs/` health checks |
+| Validation & Diagnostics | `src/validate.blood`, `src/doctor.blood` | Offline stack/catalog dry-composition & CommonMark `zdocs/` link validator, bounded 5s tool probes (`git`/`sh`), read-only home/tap/lock/`zdocs/` health checks |
 | Source & Tap Resolution | `src/source_parse.blood`, `src/source.blood`, `src/tap.blood` | Strict scheme allowlist, immutable per-commit Git trees, fuzzy catalog search (`pkg/fuzzy`) |
 | Template & Layer DAG | `src/template.blood`, `src/glob.blood`, `src/layers.blood` | Native lexer/AST with 1-based line diagnostics, diamond dedup, symlink-rejecting walk, in-memory overlays & `[context]`/`[docs]` fold |
 | Scaffolding & Hooks | `src/scaffold.blood` | Atomic writes, POSIX `+x` preservation, per-source & explicit MCP trust gating, env-only `ZPKG_VAR_*` execution |
@@ -192,7 +199,7 @@ Global flags (accepted before or after any subcommand): `--json`, `--offline`, `
 | `zpkg init-stack <NAME>` | Generate a starter `stack.toml` (with `[docs]`/`[context]`), `template/README.md`, and Blood-style `template/zdocs/` (`--kind project\|layer`, `--dir`) |
 | `zpkg tap add\|list\|update\|remove` | Manage decentralized Git or local stack catalogs (`--trusted` on `add`) |
 | `zpkg cache list\|clean` | Inspect or prune cached Git repos and BLAKE3 base snapshots (`--repos`, `--snapshots`, `--all`, `--force`, `--dir`) |
-| `zpkg doctor` | Diagnose `git`/`sh`/`blood`, `ZPKG_HOME`/`config.toml`, taps, cache, project `zpkg.json`, and `zdocs/` health (`--dir`) |
+| `zpkg doctor` | Diagnose `git`/`sh`, `ZPKG_HOME`/`config.toml`, taps, cache, project `zpkg.json`, and `zdocs/` health (`--dir`) |
 | `zpkg serve` | Run the native Blood MCP server over stdio (`--root <PATH>`, `--read-only`, `--trust`, global `--offline` / `--home`) |
 | `zpkg docs list\|show\|search\|sync` | List (`--tag`), read on demand, fuzzy-search, or regenerate `zdocs/INDEX.md` while preserving `<!-- zpkg:local -->` notes (`--dir`) |
 | `zpkg context` | Print the merged Turn-1 project context brief (applied stacks, paths, commands, approved packages, notes, and `zdocs/` topics) (`--dir`) |
@@ -345,7 +352,8 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 - [x] `v0.0.1` — Native Blood zero-hardcoded scaffolder, layer DAG, decentralized Git taps, template engine, trust-gated hooks, 3-way drift/update engine, `--json` CLI, and 75 offline tests
 - [x] `v0.2.0` — Environment & project diagnostics (`zpkg doctor`), native Blood `pkg/mcp` stdio server (`zpkg serve`), interactive `pkg/tui` fuzzy stack picker (`zpkg list -i` / `zpkg new`), operator-only MCP trust hardening, and 93 offline tests
 - [x] `v0.3.0` — Composable Blood-style `zdocs/` knowledge packs (`zpkg docs` + auto-maintained `zdocs/INDEX.md`), declarative `[context]` project briefs (`zpkg context`), offline `zpkg validate` + `doctor` `zdocs/` health checks, MCP `docs`/`context` primitives + `--root` workspace jail, and 110 offline tests
-- [ ] `Next` — Optional companion starter tap catalog (`zpkg-tap`) with real multi-language stacks & `zdocs/`, GitHub Actions CI & cross-platform native release binaries, and companion `zgraph` codegraph project
+- [x] `v0.3.1` — Deep-audit hardening (126 offline tests, zero lint warnings, zero hardcoded toolchains), single-command SHA-256-verified `install.sh`, GitHub Actions CI & multi-platform native releases, and companion curated tap [`aswin402/zpkg-stacks`](https://github.com/aswin402/zpkg-stacks)
+- [ ] `Next` — Companion `zgraph` native codegraph project and Windows prebuilt release evaluation
 
 **Contributing:** Fork the repo, create a feature branch (`feat/your-change`), add offline tests, verify `blood test && blood check && blood lint`, and open a pull request.
 
@@ -375,11 +383,11 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for detailed release notes.
 </div>
 
 <!-- MARKDOWN LINKS & IMAGES -->
-[release-shield]: https://img.shields.io/badge/RELEASE-v0.3.0-ff2414?style=for-the-badge&labelColor=0d090a
+[release-shield]: https://img.shields.io/github/v/release/aswin402/zpkg?style=for-the-badge&labelColor=0d090a&color=ff2414&include_prereleases
 [release-url]: https://github.com/aswin402/zpkg/releases
-[blood-shield]: https://img.shields.io/badge/BLOOD-v0.0.24-ff8c42?style=for-the-badge&labelColor=0d090a
-[quickstart-url]: #quick-start
-[tests-shield]: https://img.shields.io/badge/TESTS-110_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
+[ci-shield]: https://img.shields.io/github/actions/workflow/status/aswin402/zpkg/ci.yml?style=for-the-badge&labelColor=0d090a&color=ff8c42&label=CI
+[ci-url]: https://github.com/aswin402/zpkg/actions
+[tests-shield]: https://img.shields.io/badge/TESTS-126_PASSING-5ee6b0?style=for-the-badge&labelColor=0d090a
 [changelog-url]: ./CHANGELOG.md
 [stars-shield]: https://img.shields.io/github/stars/aswin402/zpkg?style=for-the-badge&labelColor=0d090a&color=ffd07b
 [stars-url]: https://github.com/aswin402/zpkg/stargazers

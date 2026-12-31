@@ -1,6 +1,6 @@
 namespace zpkg.cli_args
 
-pub const ZPKG_VERSION: str = "0.3.0"
+pub const ZPKG_VERSION: str = "0.3.1"
 
 priv fn flag_attrs(long_name: str, short_name: str, help_txt: str) -> cli.Attrs {
     cli.Attrs {

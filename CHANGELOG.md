@@ -4,6 +4,42 @@ All notable changes to **zpkg** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.3.1] - 2026-12-31
+
+Adds a single-command SHA-256-verified binary installer (`install.sh`), GitHub Actions CI and cross-platform native binary release automation (`linux-x86_64`, `linux-arm64`, `macos-arm64`), and completes a full-codebase algorithmic, parser, security, and zero-hardcoding audit.
+
+### Added
+
+- **Single-Binary Distribution & CI/CD**
+  - Added POSIX `install.sh` (`curl -fsSL https://raw.githubusercontent.com/aswin402/zpkg/main/install.sh | sh`) supporting `linux-x86_64`, `linux-arm64`, and `macos-arm64` with automatic latest-tag resolution, `SHA256SUMS.txt` verification, and atomic staging into `~/.local/bin/zpkg`.
+  - Added GitHub Actions CI (`.github/workflows/ci.yml` across Linux x86_64 and macOS arm64 running `blood test`, `blood check`, zero-warning `blood lint`, and portable release builds) and automated multi-platform release packaging (`.github/workflows/release.yml`).
+  - Added repository hygiene files (`CONTRIBUTING.md`, `SECURITY.md`, Dependabot, PR template, and issue forms).
+
+### Changed & Hardened
+
+- **Zero-Hardcoding Cleanup**
+  - Removed the hardcoded `"blood"` toolchain probe from `zpkg doctor` and `zpkg_doctor` MCP metadata (`doctor` now probes only universal runtime deps `git` and `sh`).
+  - Replaced the 4-scheme URL allowlist in `zpkg validate` with an algorithmic RFC 3986 URI scheme detector.
+  - Derived initial TUI dimensions dynamically from `term_winsize` instead of hardcoded constants.
+- **Algorithmic & Parser Upgrades**
+  - Replaced exponential recursive `**` glob matching with an iterative two-pointer `O(P*S)` matcher and Unicode `Char` scalar `?`.
+  - Rewrote the template lexer/evaluator for single-pass lexing, quote-aware close-delimiter scanning, true short-circuit `and`/`or`, strict filter comma/arity/escape parsing, UTF-8-preserving `split_words`, `RawText` trim isolation, and `MAX_EVAL_DEPTH = 64` recursion guards.
+  - Replaced `O(B*O)` JSON merging and formatting-sensitive JSON equality with `O(N)` `Map` indexing and semantic order-/numeric-aware 3-way JSON comparison.
+  - Replaced `Set`-based `trim()` 3-way `append` merges with exact-line multiplicity- and indentation-preserving line merges.
+  - Replaced ad-hoc markdown link scanning in `zpkg validate` with a CommonMark-aware scanner handling YAML frontmatter, backtick/tilde code fences, inline code spans, balanced parentheses, `<angle>` URLs, and link titles.
+  - Hardened CLI `--json` detection to stop at `--` and skip option values, and eliminated double `cli.matches` parsing.
+
+### Security
+
+- Upgraded `write_file_bytes` executable writes to atomic `CreateNew` sibling staging (`0o755`) + `rename`, preventing leaf symlink following.
+- Enforced full parent-segment `lstat` symlink checks across `run_new`, `run_apply`, `drift`, `doctor`, `zdocs`, `layers` relative Git children, snapshot blobs, and tap `catalog.toml`.
+- Hardened Git invocations with `-c credential.interactive=never -c core.askPass=/bin/false`, 120s timeout, strict `validate_git_ref`, unique `temp_seed()` staging dirs, length-prefixed BLAKE3 snapshot framing, and non-destructive error propagation in `clean_cache`.
+- Detached stdin (`exec </dev/null`) and added a 300s timeout on shell hooks/installers; sanitized `<!-- zpkg:local -->` injection in `zdocs/INDEX.md`; rejected C1 control scalars in TUI input, wrong TOML types, duplicate `[[vars]]`/taps, short `base_snapshot` hashes, and non-canonical `..` file keys.
+
+### Verification
+
+- 126 offline unit, integration, security regression, MCP stdio, TUI `TestApp`, and end-to-end CLI tests passing (`blood test`), clean `blood check`, zero `blood lint` warnings/errors, and verified portable native release binary build (`BLOOD_CPU=generic blood build zpkg.main --release -o ./zpkg`).
+
 ## [v0.3.0] - 2026-12-31
 
 Adds composable Blood-style `zdocs/` AI knowledge packs (`zpkg docs`), declarative `[context]` project briefs (`zpkg context`), offline stack and tap catalog validation (`zpkg validate`) with `doctor` `zdocs/` health checks, and MCP `docs`/`context` primitives plus a canonical `--root <PATH>` workspace jail.
