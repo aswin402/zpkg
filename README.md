@@ -91,7 +91,9 @@ Now edit a file in `./demo-app`, edit `./starter/template/README.md`, and watch 
 ```
 
 > [!TIP]
-> Register any Git repository containing a `catalog.toml` as a tap via `./zpkg tap add <name> <source>`, then browse interactively with `./zpkg list -i` (fuzzy TUI picker) or search non-interactively with `./zpkg list --query <text>`.
+> Want ready-to-use, Rust-tooling-powered stacks and composable layers right away? Register the optional curated tap (or any tap repo of your own right alongside it):
+> `./zpkg tap add official gh:aswin402/zpkg-stacks && ./zpkg list -i`
+> Nothing is hardcoded in `zpkg` — remove, fork, or mix your own private/team taps freely.
 
 ### For AI Coding Agents & LLMs
 
